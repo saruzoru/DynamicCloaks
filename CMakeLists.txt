@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.25)
+project(DynamicCloaks VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+
+set(DC_COMMONLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/extern/CommonLibSSE-NG" CACHE PATH "CommonLibSSE-NG checkout")
+
+if(MSVC)
+  file(TO_NATIVE_PATH "${DC_COMMONLIB_DIR}" DC_CLIB_NATIVE)
+  file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" DC_SRC_NATIVE)
+  add_compile_options(
+    "/d1trimfile:${DC_CLIB_NATIVE}\\"
+    "/d1trimfile:${DC_COMMONLIB_DIR}/"
+    "/d1trimfile:${DC_SRC_NATIVE}\\"
+    "/d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/"
+  )
+endif()
+
+add_library(cloth_sim STATIC
+  src/face_contact.cpp
+  src/torso_shell.cpp
+  src/cloth_mesh.cpp
+  src/cloth_sim.cpp
+  src/rig_sim.cpp
+  src/sheet_sim.cpp
+  src/vb_handoff.cpp
+)
+target_include_directories(cloth_sim PUBLIC src)
+
+add_executable(cloak_offline tests/offline.cpp)
+target_link_libraries(cloak_offline PRIVATE cloth_sim)
+
+add_executable(mv_offline tests/mv_offline.cpp src/cloak_mv.cpp)
+target_include_directories(mv_offline PRIVATE src)
+target_compile_definitions(mv_offline PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(mv_offline PRIVATE d3d11 d3dcompiler)
+
+option(DC_BUILD_PLUGIN "Build the SKSE plugin (needs CommonLibSSE-NG)" ON)
+if(DC_BUILD_PLUGIN)
+  set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
+  set(ENABLE_SKYRIM_AE ON CACHE BOOL "" FORCE)
+  set(ENABLE_SKYRIM_VR ON CACHE BOOL "" FORCE)
+  set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "" FORCE)
+  set(SKSE_SUPPORT_PATCH_SAFETY OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${DC_COMMONLIB_DIR}" CommonLib EXCLUDE_FROM_ALL)
+
+  add_library(DynamicCloaks SHARED
+    src/main.cpp
+    src/cape_export.cpp
+    src/config.cpp
+    src/cloak_detect.cpp
+    src/vb_bridge.cpp
+    src/render_hook.cpp
+    src/cloak_mv.cpp
+    src/mv_game.cpp
+    src/shell_game.cpp
+    src/world.cpp
+    src/menu.cpp
+  )
+  target_link_libraries(DynamicCloaks PRIVATE cloth_sim CommonLibSSE::CommonLibSSE d3d11 version)
+  target_precompile_headers(DynamicCloaks PRIVATE src/pch.h)
+  target_compile_definitions(DynamicCloaks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(MSVC)
+    target_link_options(DynamicCloaks PRIVATE "/PDBALTPATH:DynamicCloaks.pdb")
+  endif()
+endif()

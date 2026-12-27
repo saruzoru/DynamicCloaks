@@ -92,6 +92,8 @@ inline SimParams HeavierParams(const SimParams& p) {
 struct ArmourSurface;
 struct FrameInput {
     bool manualFit = false;
+    bool riding = false;
+    bool reattaching = false;
     bool cutOnly = false;
     unsigned tuckSides = 0;
     std::shared_ptr<const ArmourSurface> armour;
@@ -133,19 +135,20 @@ struct GearClearance {
 constexpr float kCapeRoom = 1.5f;
 
 template <class Gear>
-inline float gearRoomNeeded(const TorsoShell& shell, const TorsoShell::Frame& f, const Gear& g, float gap) {
+inline float gearRoomNeeded(const TorsoShell& shell, const TorsoShell::Frame& f, const Gear& g, float gap, bool riding=false) {
     const int a = (g.inAxis + 1) % 3, b = (g.inAxis + 2) % 3;
     const V3 face = g.c + g.nIn * g.h[g.inAxis];
     float worst = -1e30f;
     for (int i = -1; i <= 1; ++i) {
         for (int j = -1; j <= 1; ++j) {
             const V3 pt = face + g.ax[a] * (0.8f * float(i) * g.h[a]) + g.ax[b] * (0.8f * float(j) * g.h[b]);
+            if (riding && pt.z < -22.f) continue;
             TorsoShell::Q q{};
             std::uint8_t hint = 0;
             if (shell.query(f, pt, q, hint) && q.R > 0.0f) worst = std::max(worst, q.R + gap - q.r);
         }
     }
-    return worst > -1e29f ? worst : 0.0f;
+    return worst;
 }
 
 struct StepStats {

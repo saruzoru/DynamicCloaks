@@ -541,7 +541,22 @@ void GatherBody(RE::Actor* actor, ActorEnvCache& cache, const Config& cfg, std::
 void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const Config& cfg, float torsoZ, std::vector<dc::Plane>& out) {
     out.clear();
     if (!cfg.worldPlanes || !actor) return;
-    const auto ap = actor->GetPosition();
+
+    RE::NiPointer<RE::Actor> mount;
+    const bool seated = actor->IsOnMount();
+    if (seated != cache.mountedPlanes) {
+        cache.planeTimer = 99.f;
+        cache.cachedPlanes.clear();
+        cache.mountedPlanes = seated;
+    }
+    if (seated && (!actor->GetMount(mount) || !mount)) return;
+    const auto ap = mount ? mount->GetPosition() : actor->GetPosition();
+    const bool changing=actor->GetActorRuntimeData().boolFlags.any(RE::Actor::BOOL_FLAGS::kGettingOnOffMount);
+    if ((seated && !(torsoZ-ap.z>55.f)) || (!seated && changing && torsoZ-ap.z<36.f)) {
+        cache.planeTimer=99.f;
+        cache.cachedPlanes.clear();
+        return;
+    }
     const dc::V3 curPos{ap.x, ap.y, ap.z};
     cache.planeTimer += dt;
     if (cache.planeTimer < 0.25f && dc::len(curPos - cache.lastPlanePos) < 12.0f) {

@@ -143,26 +143,50 @@ struct Capsule {
 
 inline int MountColliders(const V3& tail, const V3& pelvis, const V3& spine3, const V3& femurL, const V3& femurR,
                           const V3& saddle, Capsule* out) {
-    const V3 along = spine3 - pelvis;
-    const float l = std::sqrt(along.x * along.x + along.y * along.y + along.z * along.z);
-    if (!(l > 5.0f) || !(l < 200.0f)) return 0;
-    const float s = std::min(std::max(l / 44.5f, 0.6f), 1.8f);
-    const V3 fwd = along * (1.0f / l);
-    V3 right = femurR - femurL;
-    right = right - fwd * (right.x * fwd.x + right.y * fwd.y + right.z * fwd.z);
-    const float rl = std::sqrt(right.x * right.x + right.y * right.y + right.z * right.z);
-    if (!(rl > 1.0f)) return 0;
-    right = right * (1.0f / rl);
-    const V3 up{right.y * fwd.z - right.z * fwd.y, right.z * fwd.x - right.x * fwd.z, right.x * fwd.y - right.y * fwd.x};
-    const std::uint8_t kFlags = kColLeg | kColMount;
-    int n = 0;
-    for (int k = -1; k <= 1; ++k) {
-        const V3 o = right * (12.0f * s * float(k));
-        out[n++] = {tail + o, spine3 + o, 14.0f * s, kFlags};
+    const float length = len(pelvis-tail);
+    if (!(length > 5.f && length < 200.f) || !finite(spine3) || !finite(saddle)) return 0;
+    const float s = std::clamp(length/39.5f,.6f,1.8f);
+    const V3 fwd = (pelvis-tail)*(1.f/length);
+    V3 up = unitOr(cross(femurR-femurL,fwd),{});
+    if (up.z<0.f) up=up*(-1.f);
+    if (len2(up)<.5f || dot(spine3-pelvis,fwd)<3.f) return 0;
+    const V3 right = cross(fwd,up);
+    const auto point = [&](float x,float y,float z) {
+        return tail + (right*x+fwd*y+up*z)*s;
+    };
+    constexpr std::uint8_t flags = kColLeg | kColMount;
+    out[0]={point(0,15,-5.5f),point(0,33,-4.7f),22.f*s,flags};
+    for (int k=1;k<=2;++k) {
+        const float side=k==1 ? -10.5f : 10.5f;
+        out[k]={point(side,18,-5.8f),point(side,31,-4.1f),20.5f*s,flags};
     }
-    const V3 cantle = saddle + fwd * (-22.0f * s) + up * (-6.0f * s);
-    out[n++] = {cantle - right * (13.0f * s), cantle + right * (13.0f * s), 8.0f * s, kFlags};
-    return n;
+
+    const float at=std::clamp(dot(saddle-tail,fwd)/s-26.f,42.f,50.f);
+    const V3 cantle=point(0,at,std::clamp(dot(saddle-tail,up)/s-8.5f,6.f,14.f));
+    out[3]={cantle-right*(11.f*s),cantle+right*(11.f*s),10.f*s,flags};
+    return 4;
+}
+
+inline float mountGrip(float drop) {
+    const float w=std::clamp((drop-14.f)/11.f,0.f,1.f);
+    return 1.f-w*w*(3.f-2.f*w);
+}
+
+inline V3 mountPush(const V3& d,const V3& up,float radius,float limit) {
+    const float h=dot(d,up);
+    if (h>=radius || limit<=0.f) return {};
+    const V3 side=d-up*h;
+    const float r2=len2(side);
+    if (!(r2<radius*radius)) return {};
+    const float rise=std::sqrt(radius*radius-r2)-h;
+    if (!(rise>0.f)) return {};
+    const float lateral=std::sqrt(r2)/radius;
+    if (lateral>.65f && h<0.f && len2(d)>=radius*radius) return {};
+    const float u=std::clamp((lateral-.62f)*3.f,0.f,1.f);
+    const V3 n=unitOr(up*(1.f-u)+unitOr(side+up*std::max(0.f,h),up)*u,up);
+    const float projected=dot(d,n);
+    const float exit=std::sqrt(std::max(0.f,projected*projected+radius*radius-len2(d)))-projected;
+    return n*std::clamp(exit,0.f,limit);
 }
 
 struct Plane {
@@ -177,6 +201,7 @@ struct OuterGearBox {
     V3 half;
     bool isBackpack = false;
     std::uint32_t tag = 0;
+    bool isBolt = false;
 };
 constexpr std::uint32_t kMaxHipGear = 12;
 

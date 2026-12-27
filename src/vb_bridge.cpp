@@ -3596,12 +3596,12 @@ void StepCloak(CloakInstance& inst, float dt, const dc::FrameInput& inWorn, cons
     else if (inst.sheetMode) inst.sheet.step(dt, in, p, inst.lastStats);
     else inst.sim.step(dt, in, p, inst.lastStats);
     auto& contact = inst.contact;
-    const bool cutting=(pWorn.hideClippingArmor || inst.hideCape || inst.setup.hideCollar || inst.tuckUnder) && inst.cutBody && !inst.painted && inWorn.armour && inWorn.hasShell && inst.mesh &&
+    const bool cutting=!inWorn.reattaching && (pWorn.hideClippingArmor || inst.hideCape || inst.setup.hideCollar || inst.tuckUnder) && inst.cutBody && !inst.painted && inWorn.armour && inWorn.hasShell && inst.mesh &&
         !inst.rigMode && !inst.shapes.empty() && inst.shapes[0] && inst.cutRefused!=inWorn.armour &&
         inst.cutLost<=kCutTries;
     contact.keepDrawn=cutting;
     contact.tuckUnder=inst.tuckUnder && !inst.noFit;
-    const bool masking=(!cutting || !inst.cutLeft.empty()) && p.hideClippingArmor && inst.hide==HideMode::All && inst.maskBody && !inst.painted && !inst.fit.hidesPart() && in.armour && in.hasShell;
+    const bool masking=!inWorn.reattaching && (!cutting || !inst.cutLeft.empty()) && p.hideClippingArmor && inst.hide==HideMode::All && inst.maskBody && !inst.painted && !inst.fit.hidesPart() && in.armour && in.hasShell;
     const bool neck=p.hideCapeAtNeck && in.hasShell;
     const bool layers=p.faceContacts && (capture || inner);
     inst.layered=layers && inner;

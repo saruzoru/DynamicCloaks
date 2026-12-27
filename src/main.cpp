@@ -19,7 +19,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "1.27.1";
+constexpr const char* kVersion = "1.27.2";
 
 using Clock = std::chrono::steady_clock;
 
@@ -50,6 +50,7 @@ struct ActorEntry {
     bool isPlayer = false;
     std::string name;
     const void* root3d = nullptr;
+    const void* source[int(RE::BIPED_OBJECT::kEditorTotal)]{};
     float distToCam = 0.0f;
     float distToPlayer = 0.0f;
     std::uint32_t rank = 0;
@@ -67,6 +68,16 @@ struct ActorEntry {
     float jobDt = 0.0f;
     bool resultReady = false;
     bool waitingReadback = false;
+    Clock::time_point recoverUntil{};
+    Clock::time_point meshRetryAfter{};
+
+    void LostSource() {
+        if (isPlayer) recoverUntil = Clock::now() + std::chrono::milliseconds(350);
+    }
+
+    bool Recovering() const {
+        return isPlayer && recoverUntil != Clock::time_point{} && Clock::now() < recoverUntil;
+    }
     bool paused = false;
     float lastUnderwater = 0.0f;
 
@@ -402,15 +413,31 @@ bool NearView(RE::NiCamera* cam, const RE::NiPoint3& chest, float distToCam) {
     return u > -kEdge && u < 1.0f + kEdge && v > -kEdge && v < 1.0f + kEdge;
 }
 
+bool KeepLiveSources(ActorEntry& ae, RE::Actor* actor);
+
 void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
                      const std::vector<dcp::detect::CloakGroup>& found, bool& anyWaiting) {
     auto* root = actor ? actor->Get3D(false) : nullptr;
+
+    if (!ae.cloaks.empty()) {
+        KeepLiveSources(ae, actor);
+        if (found.empty() && !ae.cloaks.empty()) ae.LostSource();
+    }
     if (root != ae.root3d) {
         ae.DetachAll();
         ae.root3d = root;
     }
     if (ae.isPlayer) g_playerCapes.clear();
     if (!root) return;
+
+    const auto& current=actor->GetBiped(false);
+    if (current) {
+        constexpr int body=int(RE::BIPED_OBJECT::kBody);
+        ae.source[body]=current->objects[body].partClone.get();
+        for (const auto& g:found)
+            if (g.bipedSlot>=0 && g.bipedSlot<int(RE::BIPED_OBJECT::kEditorTotal))
+                ae.source[g.bipedSlot]=current->objects[g.bipedSlot].partClone.get();
+    }
 
     if (ae.isPlayer) {
         for (const auto& g : found) {
@@ -451,8 +478,12 @@ void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
         }
     }
 
+    if (ae.shell && !ae.RefCloak()) dcp::shell::RestoreClearances(*ae.shell);
+
     const auto now = Clock::now();
-    ae.waitingReadback = false;
+    if (!found.empty()) ae.recoverUntil = {};
+    ae.waitingReadback = ae.Recovering();
+    if (ae.waitingReadback) anyWaiting = true;
     for (const auto& g : found) {
         const auto worn = std::find_if(ae.cloaks.begin(), ae.cloaks.end(), [&](const auto& c) { return c->groupKey == g.key; });
         const bool exists = worn != ae.cloaks.end();
@@ -544,6 +575,20 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
         touch(player, true, 0.0f, Dist(pPos, camPos), 0);
     } else {
         g_playerCapes.clear();
+        if (cfg.player) {
+            auto it = g_actors.find(player->GetFormID());
+            if (it != g_actors.end() && it->second) {
+                auto& ae = *it->second;
+                if (!ae.cloaks.empty()) {
+                    ae.LostSource();
+                    ae.DetachAll();
+                }
+                if (ae.Recovering()) {
+                    ae.lastSeenFrame = g_frame;
+                    ae.waitingReadback = anyWaiting = true;
+                }
+            }
+        }
     }
     for (std::size_t i = 0; i < npcs.size(); ++i) {
         touch(npcs[i].actor, false, npcs[i].dPlayer, npcs[i].dCam, std::uint32_t(i + 1));
@@ -581,13 +626,38 @@ void RetryWaitingActors(RE::PlayerCharacter* player, const dcp::Config& cfg, boo
         }
         RE::Actor* actor = ae->isPlayer ? static_cast<RE::Actor*>(player) : RE::TESForm::LookupByID<RE::Actor>(id);
         if (!actor || !actor->Get3D(false)) {
-            ae->waitingReadback = false;
+            ae->waitingReadback = ae->Recovering();
+            if (ae->waitingReadback) anyWaiting = true;
             continue;
         }
         dcp::detect::FindCloaks(actor, cfg, found);
         SyncActorCloaks(*ae, actor, cfg, found, anyWaiting);
     }
     g_retryAttachSoon = anyWaiting;
+}
+
+bool KeepLiveSources(ActorEntry& ae, RE::Actor* actor) {
+    auto* root=actor ? actor->Get3D(false) : nullptr;
+    if (!root || root!=ae.root3d) {
+        ae.DetachAll();
+    } else {
+        const auto& biped=actor->GetBiped(false);
+        const auto matches=[&](int slot) {
+            return biped && slot>=0 && slot<int(RE::BIPED_OBJECT::kEditorTotal) &&
+                biped->objects[slot].partClone.get()==ae.source[slot];
+        };
+        const bool sameBody=matches(int(RE::BIPED_OBJECT::kBody));
+        const auto gone=std::erase_if(ae.cloaks,[&](CloakPtr& c) {
+            if (c && sameBody && matches(c->bipedSlot)) return false;
+            if (c) c->Detach();
+            return true;
+        });
+        if (!gone) return true;
+        if (ae.shell && !ae.RefCloak()) dcp::shell::RestoreClearances(*ae.shell);
+    }
+    ae.LostSource();
+    if (root || ae.Recovering()) ae.waitingReadback=g_retryAttachSoon=true;
+    return !ae.cloaks.empty();
 }
 
 void PollAttaches(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg) {
@@ -605,7 +675,15 @@ void PollAttaches(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg) {
         const auto state = stale ? dcp::bridge::AttachState::Retry : dcp::bridge::PollAttach(*c, cfg, why);
         if (state == dcp::bridge::AttachState::Failed || state == dcp::bridge::AttachState::Retry) {
             if (state == dcp::bridge::AttachState::Failed) RememberFailure(FailKey(actor, c->groupKey, c->bipedSlot), true, Clock::now(), why);
-            else spdlog::info("attach '{}': {}, tried again at the next scan", c->label, why);
+            else {
+                const auto now = Clock::now();
+                if (ae.isPlayer && now >= ae.meshRetryAfter) {
+                    ae.meshRetryAfter = now + std::chrono::milliseconds(450);
+                    ae.LostSource();
+                    ae.waitingReadback = g_retryAttachSoon = true;
+                }
+                spdlog::info("attach '{}': {}, tried again at the next scan", c->label, why);
+            }
             c->Detach();
             it = ae.cloaks.erase(it);
             continue;
@@ -621,6 +699,7 @@ void UploadActor(ActorEntry& ae, const dcp::Config& cfg, float& totalStepMs) {
     for (auto& c : ae.cloaks) {
         if (!c || !c->ready) continue;
         dcp::bridge::UploadFrame(*c, ae.jobIn.spine2World, ae.distToCam, cfg);
+        if (c->replaced) continue;
         dcp::cape::Publish(ae.id, *c, ae.jobIn.spine2World, ae.env.wetness, ae.jobDt);
         dcp::bridge::UpdateWetLook(*c, ae.env.wetness, cfg);
         totalStepMs += c->lastStats.stepMs;
@@ -640,7 +719,10 @@ void UploadActor(ActorEntry& ae, const dcp::Config& cfg, float& totalStepMs) {
         c->Detach();
         return true;
     });
-    if (gone) g_scanTimer = 99.0f;
+    if (gone) {
+        ae.LostSource();
+        ae.waitingReadback=g_retryAttachSoon=true;
+    }
 }
 
 void TickImpl(RE::PlayerCharacter* player, float dt);
@@ -771,8 +853,10 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     for (auto& [id, ae] : g_actors) {
         if (!ae || ae->cloaks.empty() || !ae->resultReady) continue;
         if (ae->isPlayer ? playerWorkerBusy : npcWorkerBusy) continue;
-        if (ae->isPlayer) notePlayer(*ae);
         ae->resultReady = false;
+        RE::Actor* actor=ae->isPlayer ? static_cast<RE::Actor*>(player) : RE::TESForm::LookupByID<RE::Actor>(id);
+        if (!KeepLiveSources(*ae,actor)) continue;
+        if (ae->isPlayer) notePlayer(*ae);
         UploadActor(*ae, cfg, totalStepMs);
     }
     lap.to(kPartUpload);
@@ -810,15 +894,15 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
 
         RE::Actor* actor = ae->isPlayer ? static_cast<RE::Actor*>(player)
                                         : RE::TESForm::LookupByID<RE::Actor>(id);
-        if (!actor || !actor->Get3D(false)) {
-            for (auto& c:ae->cloaks) if (c->ready) c->ClearCrossings();
-            continue;
-        }
+        if (!KeepLiveSources(*ae,actor)) continue;
 
         PollAttaches(*ae, actor, cfg);
         lap.to(kPartAttach);
         auto* refCloak = ae->RefCloak();
-        if (!refCloak) continue;
+        if (!refCloak) {
+            if (ae->shell) dcp::shell::RestoreClearances(*ae->shell);
+            continue;
+        }
 
         const auto ap = actor->GetPosition();
         ae->distToCam = Dist(ap, camPos);
@@ -1143,7 +1227,7 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
 }
 
 SKSEPluginInfo(
-    .Version = {1, 27, 1, 0},
+    .Version = {1, 27, 2, 0},
     .Name = "DynamicCloaks",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

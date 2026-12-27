@@ -655,10 +655,17 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     Cap caps[48];
     std::uint32_t nCaps = 0;
     capsLocal_.clear();
+    const Cap* crown=nullptr;
+    unsigned horseParts=0;
     for (const auto& c : in.capsules) {
         capsLocal_.push_back({invRef.point(c.a), invRef.point(c.b), c.r * invS, (c.flags & kColArm) != 0, (c.flags & kColLeg) != 0,
                               (c.flags & kColMount) != 0});
         if (nCaps >= 48) break;
+        if (c.flags & kColMount) {
+            if (!horseParts++) crown=&caps[nCaps];
+            caps[nCaps++]={invRef.point(c.a),invRef.point(c.b),(c.r+1.05f)*invS,false,true};
+            continue;
+        }
         caps[nCaps++] = {invRef.point(c.a), invRef.point(c.b),
                          c.r * invS + ((c.flags & kColTorso) ? p.bodyMargin : p.limbMargin) * invS + kPointRadius * invS +
                              ((c.flags & kColLeg) ? (dense_ ? 1.5f : kMeshRoom) * invS : 0.0f),
@@ -730,6 +737,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 float yIn, yOut, w;
                 if (!gearInnerY(gears[g], rest_[i], gm, ft, yIn, yOut, w)) continue;
                 if (!dense_) w *= 1.0f - smoothstep(0.35f, 0.7f, drop_[i]);
+                if (horseParts) w *= mountGrip((spineZ_-rest_[i].z)/invS);
                 if (w <= 0.0f) continue;
                 const float y = std::max(rest_[i].y, yIn + kPointRadius * invS);
                 holdY_[i] = holdW_[i] > 0.0f ? std::max(holdY_[i], y) : y;
@@ -756,6 +764,13 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     const float wet = clamp01(in.wetness);
     const float gravEff = kGravityAccel * p.gravity * (1.0f + p.wetWeight * wet) * invS;
     const V3 gDir = unitOr(toBody(basis, {0.0f, 0.0f, 1.0f}), {0, 0, 1}) * -1.0f;
+    const bool seated=horseParts==4 && crown && dense_;
+    V3 horseForward{},horseRight{},horseUp{};
+    if (seated) {
+        horseForward=unitOr(crown->b-crown->a,{0,1,0});
+        horseRight=unitOr(cross(horseForward,gDir*(-1.f)),{1,0,0});
+        horseUp=cross(horseRight,horseForward);
+    }
 
     auto liftUp = [&gDir](const V3& a, const V3& b) {
         const V3 ax = unitOr(b - a, V3{0.0f, 1.0f, 0.0f});
@@ -1158,6 +1173,30 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     }
                 }
 
+                if (seated) {
+                    const float drop=(spineZ_-rest_[i].z)/invS;
+                    const float free=1.f-mountGrip(drop);
+                    if (free>.001f) {
+                        const V3 rel=x-crown->a;
+                        const float across=rest_[i].x/invS;
+                        const float absX=std::abs(across);
+                        const float side=std::min(absX,10.f)+20.f*std::sin(std::clamp((absX-10.f)/20.f,0.f,1.48f));
+                        const float u=dot(rel,horseForward);
+                        const float h=dot(rel,horseUp);
+                        const float along=(57.f-drop*.93f)*invS;
+                        const float settle=1.f-.7f*smoothstep(50.f,260.f,len(velSmooth_));
+                        const float width=std::copysign(side,across)*invS;
+                        const float fall=std::max(0.f,absX-10.f);
+                        const float z=crown->r-(20.f*(1.f-std::cos(std::min(fall/20.f,1.57f)))+
+                            std::max(0.f,fall-31.4f))*invS;
+                        const V3 shift=horseRight*(width-dot(rel,horseRight))+
+                            horseForward*(along-u)+horseUp*(std::min(z-h,0.f)*.48f);
+                        const V3 pull=shift*(free*settle*std::min(.018f,1.f*invS/std::max(len(shift),.1f)));
+                        x+=pull;
+                        old_[i]+=pull;
+                    }
+                }
+
                 const float gearW = holdW_[i] * ((contact_[i] & 4u) ? 0.25f : 1.0f);
                 if (gearW > 0.0f) {
                     const V3 home{rest_[i].x, holdY_[i], rest_[i].z};
@@ -1221,23 +1260,19 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     const Cap& cc = caps[c];
                     const V3 cl = closestOnSegment(x, cc.a, cc.b);
                     const V3 d = x - cl;
+                    if (cc.mount) {
+                        const auto push=mountPush(d,liftUp(cc.a,cc.b),cc.r,kMaxPush*invS);
+                        if (len2(push)<1e-10f) continue;
+                        x+=push;
+                        old_[i]+=push;
+                        contact_[i] |= 1u | 4u;
+                        contactN_[i] += unitOr(push,{0,0,1});
+                        continue;
+                    }
                     const float d2 = dot(d, d);
                     if (d2 >= cc.r * cc.r) continue;
                     const float dl = std::sqrt(d2);
                     const float ny = dl > 1e-5f ? d.y / dl : -1.0f;
-                    if (cc.mount) {
-                        const V3 up = liftUp(cc.a, cc.b);
-                        const float hc = dot(d, up);
-                        const V3 lat = d - up * hc;
-                        const float l2 = dot(lat, lat);
-                        if (l2 >= cc.r * cc.r) continue;
-                        const float t = std::sqrt(cc.r * cc.r - l2) - hc;
-                        if (t <= 0.0f) continue;
-                        x += up * std::min(t, kMaxPush * invS);
-                        contact_[i] |= 1u | 4u;
-                        contactN_[i] += up;
-                        continue;
-                    }
                     if (cc.arm || dense_) {
                         V3 nrm = dl > 1e-5f ? d * (1.0f / dl) : V3{0.0f, -1.0f, 0.0f};
                         if (actorInWater && nrm.y > 0.05f) {

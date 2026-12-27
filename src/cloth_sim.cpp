@@ -482,7 +482,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
             const V3 outW = toWorld(basis, {0.0f, -1.0f, 0.0f});
             for (std::uint32_t g = 0; g < nGear; ++g) {
                 const auto& pg = gears[g];
-                const float needed = std::clamp(gearRoomNeeded(*in.shell, fNow, pg, channelGap) * sc, -p.gearMaxOffset, p.gearMaxOffset);
+                const float needed = std::clamp(gearRoomNeeded(*in.shell, fNow, pg, channelGap, in.riding) * sc, -p.gearMaxOffset, p.gearMaxOffset);
                 stats.clearances[g] = {pg.tag, needed, outW};
             }
         }

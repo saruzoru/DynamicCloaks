@@ -1364,6 +1364,7 @@ bool RunDump(const std::string& label, const std::vector<dc::ShapeMeshInput>& sh
             }
             if (std::getenv("DC_NOLIMBS")) in.capsules.clear();
 
+            in.riding = riding > 0.5f;
             nHorseCaps = 0;
             if (riding > 0.5f) {
                 const dc::M34 hm = root.mul(Trans({0.0f, 0.0f, 1.2f * bob}));
@@ -1527,6 +1528,17 @@ bool CheckGearFit() {
     layer.clearances[2].neededOutward=1;
     collectGearContacts(combined,layer);
     if (combined.clearanceCount!=2 || combined.clearances[0].neededOutward!=3 || combined.clearances[1].neededOutward!=1) return false;
+
+    StepStats settle{},slices{};
+    const float missed=std::clamp(gearRoomNeeded(TorsoShell{},TorsoShell::Frame{},GearLocal{},1.f,true),-14.f,14.f);
+    slices.clearanceCount=2;
+    slices.clearances[0]={1,-4.f,{0,-1,0}};
+    slices.clearances[1]={1,missed,{0,-1,0}};
+    collectGearContacts(settle,slices);
+    if (settle.clearanceCount!=1 || settle.clearances[0].neededOutward!=-4.f) return false;
+    slices.clearances[1].neededOutward=1.5f;
+    collectGearContacts(settle,slices);
+    if (settle.clearances[0].neededOutward!=1.5f) return false;
     CapeMount bow,quiver,hip;
     for(float s:{-1.f,1.f}) for (float z:{-1.f,1.f}) {
         bow.add({s*2,-12+s,z*30});
@@ -2722,6 +2734,143 @@ bool CheckHipScabbardAndCollarFit() {
     return true;
 }
 
+bool CheckShoulderClearance() {
+    constexpr float plateY = -16.0f;
+    dc::BoneSkin4 weight{};
+    weight.w[0] = 1.0f;
+    auto plate = std::make_shared<dc::ArmourSurface>();
+    plate->points = {
+        {{-14, plateY,  3}, weight, 1, 0}, {{14, plateY,  3}, weight, 1, 1},
+        {{ 14, plateY, 17}, weight, 1, 2}, {{-14, plateY, 17}, weight, 1, 3}
+    };
+    plate->indices = {0, 1, 2, 0, 2, 3};
+
+    dc::ClothMesh mesh;
+    mesh.restPos = {{-10, -17, 7}, {10, -17, 7}, {10, -17, 13}, {-10, -17, 13}};
+    mesh.restNormal.assign(4, dc::V3{0, -1, 0});
+    mesh.freeWeight.assign(4, 0.0f);
+    mesh.dropFrac.assign(4, 0.0f);
+    mesh.collarIndices = plate->indices;
+    auto& pins = mesh.shapes.emplace_back();
+    pins.verts.resize(4);
+    for (unsigned i = 0; i < 4; ++i) pins.verts[i].p0 = i;
+    const std::vector<dc::BoneSkin4> weights(4, weight);
+    const dc::MaskPose draw{weights, &mesh.restPos, true, false, false,
+                            nullptr, false, nullptr, nullptr, &mesh.restPos};
+    dc::M34 shoulder{};
+    dc::FrameInput in{};
+    in.hasShell = true;
+    in.armour = plate;
+    in.armourMats = {dc::M34{}};
+    in.boneMats = &shoulder;
+    in.boneMatCount = 1;
+    auto& box = in.outerGear[0];
+    box.c = {0, -16.5f, 10};
+    box.ax[0] = {1, 0, 0};
+    box.ax[1] = {0, 1, 0};
+    box.ax[2] = {0, 0, 1};
+    box.half = {12, 1.5f, 5};
+    box.tag = 42;
+    dc::SimParams p{};
+    p.faceContacts = p.outerGearSandwich = true;
+    dc::FaceContact fc;
+    auto frame = [&](float motion, bool gear) {
+        shoulder.m[1][3] = motion;
+        in.outerGearCount = gear ? 1u : 0u;
+        dc::StepStats stats{};
+        stats.clearanceCount = in.outerGearCount;
+        stats.clearances[0].tag = box.tag;
+        fc.pos = mesh.restPos;
+        fc.normal = mesh.restNormal;
+        fc.solve(mesh, in, p, 1.0f / 30.0f, stats, &draw);
+        fc.restGear(in, p, stats);
+        const float room = stats.clearances[0].neededOutward;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto shift = i < fc.drawShift.size() ? fc.drawShift[i] : dc::V3{};
+            const float y = shoulder.point(mesh.restPos[i] + shift).y;
+            if (!(y < plateY && (!gear || box.c.y + box.half.y - room <= y))) {
+                std::cerr << "FAIL: shoulder pin " << i << " motion=" << motion
+                          << " gear=" << gear << " y=" << y << " plate=" << plateY << " room=" << room << '\n';
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!frame(0, false) || !frame(3, false) || !frame(3, true)) return false;
+    std::printf("  Moving shoulder pins and upper-back gear clearance: PASS\n");
+
+    in.hipGearCount=1;
+    auto& pouch=in.hipGear[0];
+    pouch=box;
+    pouch.tag=43;
+    pouch.c={0,-19.f,10.f};
+    pouch.half={6.f,1.f,2.f};
+    pouch.isBolt=true;
+    for (bool armed:{false,true}) {
+        if (!frame(0.f,armed)) return false;
+        for (size_t i=0;i<4;++i) {
+            if (i>=fc.drawShift.size() || !(mesh.restPos[i].y+fc.drawShift[i].y < -20.f)) {
+                std::cerr<<"FAIL: bolt case through cloth, vertex "<<i<<"\n";
+                return false;
+            }
+        }
+    }
+    std::printf("  Bolt case below cloth and outer gear: PASS\n");
+    return true;
+}
+
+bool CheckHeldLimbCrossing() {
+    dc::ClothMesh mesh;
+    for (float z : {12.f, 2.f, -8.f})
+        for (float x : {-10.f, 0.f, 10.f}) mesh.restPos.push_back({x, -16.f, z});
+    mesh.freeWeight.assign(9, 1.f);
+    mesh.ok = true;
+    dc::SheetSim sheet;
+    if (!sheet.init(&mesh)) return false;
+    dc::SimParams p{};
+    p.gearMargin = p.limbMargin = 0.f;
+    dc::FrameInput in{};
+    in.outerGearCount = 1;
+    auto& gear = in.outerGear[0];
+    gear.c = {0, -17, 2};
+    gear.half = {5, 1, 5};
+    gear.ax[0] = {1, 0, 0};
+    gear.ax[1] = {0, 1, 0};
+    gear.ax[2] = {0, 0, 1};
+    dc::StepStats stats{};
+
+    for (float y : {-15.97f, -16.03f, -15.97f}) {
+        in.capsules = {{{0, y, -6}, {0, y, 10}, 5.f, dc::kColArm}};
+        sheet.step(.001f, in, p, stats);
+        const auto q = sheet.positions()[4];
+        if (!stats.sandwichedVerts || !(q.y <= y - 7.49f && stats.heldShakeLimb < .25f)) {
+            std::cerr << "FAIL: held cloth switched sides at arm axis y=" << y << " cloth=" << q.y << '\n';
+            return false;
+        }
+    }
+    in.capsules.assign(2, dc::Capsule{{-8, -16, 11}, {8, -16, 11}, 8.f, dc::kColLeg | dc::kColMount});
+    sheet.step(.001f, in, p, stats);
+    const float lift = sheet.positions()[4].z - mesh.restPos[4].z;
+    if (!(lift > 0.f && lift <= 14.01f)) {
+        std::cerr << "FAIL: stacked saddle lift " << lift << '\n';
+        return false;
+    }
+    const dc::V3 up{0,0,1};
+    const auto center=dc::mountPush({0,0,10},up,20,16);
+    const auto edge=dc::mountPush({18,0,5},up,20,16);
+    const auto below=dc::mountPush({19,0,-19},up,20,16);
+    if (std::abs(center.z-10.f)>.01f || edge.x<=0.f || edge.z>=center.z ||
+        dc::len2(below)>0.f || dc::mountGrip(12.f)!=1.f || dc::mountGrip(30.f)!=0.f) return false;
+    dc::Capsule horse[4];
+    if (dc::MountColliders({0,-72,115},{0,-33,114},{0,11,107},{-13,-55,95},
+                            {13,-55,95},{1,-1,135},horse)!=4) return false;
+    if (!(horse[0].a.z+horse[0].r>horse[1].a.z+horse[1].r &&
+          horse[0].a.z+horse[0].r>128.f && horse[3].a.z+horse[3].r>134.f)) return false;
+    std::printf("  Gear-held limb crossing, rump, flank and saddle lift: PASS\n");
+    return true;
+}
+
 bool CheckWetTimeSkip() {
     dc::GameTimeTracker clk;
     const float dt60 = 1.0f / 60.0f;
@@ -3768,6 +3917,8 @@ int main(int argc, char** argv) {
     if (!physics) allOk &= RunLegArmourCheck();
     allOk &= RunLandingCheck();
     allOk &= CheckHipScabbardAndCollarFit();
+    allOk &= CheckShoulderClearance();
+    allOk &= CheckHeldLimbCrossing();
     allOk &= CheckWetTimeSkip();
     if (tested == 0) {
         std::cerr << "FAIL: no .dcmesh files found in " << dataDir.string() << "\n";

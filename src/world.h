@@ -34,6 +34,7 @@ struct ActorEnvCache {
     float wetness = 0.0f;
     float pendingWetSkip = 0.0f;
     float planeTimer = 99.0f;
+    bool mountedPlanes = false;
     std::uint32_t planeRejects = 0;
 
     const RE::TESForm* armourItem = nullptr;

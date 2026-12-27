@@ -96,6 +96,7 @@ private:
 
     std::vector<V3> hFin_[2], hGear_[2], hArm_[2], hLimb_[2];
     std::vector<std::uint8_t> hHeld_;
+    std::vector<std::uint8_t> heldLimb_;
     std::uint32_t shellId_ = 0;
     float fitMargin_ = -1.f;
     std::uint32_t collarMoved_ = 0;

@@ -11,6 +11,7 @@ namespace dc {
 namespace {
 constexpr float kGravityAccel = 686.0f;
 constexpr float kTeleportDist = 80.0f;
+constexpr float kTeleportSpeed = 8000.0f;
 constexpr float kMaxSpeed = 600.0f;
 constexpr float kMaxFrameAccel = 1600.0f;
 constexpr float kMaxTurnRate = 5.0f;
@@ -129,6 +130,8 @@ bool ClothSim::init(const ClothMesh* mesh) {
     shellEase_ = 0.0f;
     histCount_ = 0;
     velSmooth_ = {};
+    angSmooth_ = {};
+    prevAngVel_ = {};
     hasVel_ = false;
     hasBob_ = false;
     bobVel_ = {};
@@ -137,12 +140,13 @@ bool ClothSim::init(const ClothMesh* mesh) {
     if (!mesh_ || !mesh_->ok) return false;
     const std::size_t n = mesh_->restPos.size();
     pos_.assign(n, V3{});
+    prevStepPos_.assign(n, V3{});
     oldPos_.assign(n, V3{});
     vel_.assign(n, V3{});
     worldPos_.assign(n, V3{});
     aeroAcc_.assign(n, V3{});
     norm_.assign(n, V3{0, -1, 0});
-    clampHeight_ = kClampMin - 1.0f;
+    clampHeight_ = kClampLow - 1.0f;
     shoulderMotion_.resize(n);
     steadyMass_.resize(n);
     pinPrev_.assign(n, V3{});
@@ -163,6 +167,7 @@ void ClothSim::reset(const M34& spine2World) {
     const std::size_t n = mesh_->restPos.size();
     for (std::size_t i = 0; i < n; ++i) {
         pos_[i] = mesh_->restPos[i];
+        prevStepPos_[i] = pos_[i];
         oldPos_[i] = pos_[i];
         pinPrev_[i] = pos_[i];
         pinCur_[i] = pos_[i];
@@ -175,6 +180,8 @@ void ClothSim::reset(const M34& spine2World) {
     pinValid_ = false;
     histCount_ = 0;
     velSmooth_ = {};
+    angSmooth_ = {};
+    prevAngVel_ = {};
     hasVel_ = false;
     hasBob_ = false;
     bobVel_ = {};
@@ -214,13 +221,14 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         prevRef_ = ref;
         velSmooth_ = {};
     }
-    const bool teleported = resync || len(org - prevRef_.trans()) > kTeleportDist;
+    const bool teleported = resync || len(org - prevRef_.trans()) > std::max(kTeleportDist, kTeleportSpeed * dt);
     if (teleported) {
         histCount_ = 0;
         hasVel_ = false;
         hasBob_ = false;
         bobVel_ = {};
         angSmooth_ = {};
+        prevAngVel_ = {};
         prevCaps_.clear();
         prevShellPose_.ok = false;
         pinValid_ = false;
@@ -288,6 +296,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         if (!hasVel_) {
             velSmooth_ = vWin;
             angSmooth_ = wWin;
+            prevAngVel_ = wWin;
             hasVel_ = true;
         } else {
             const V3 prev = velSmooth_;
@@ -299,6 +308,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         }
     } else {
         angSmooth_ = {};
+        prevAngVel_ = {};
     }
     const V3 frameVelL = toBody(basis, velSmooth_) * invS;
 
@@ -326,11 +336,16 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         hasBob_ = false;
     }
 
+    V3 omegaApp = angSmooth_;
+    {
+        const float omLen = len(omegaApp);
+        if (omLen > kMaxTurnRate) omegaApp *= kMaxTurnRate / omLen;
+    }
+    prevAngVel_ = omegaApp;
     V3 turnAxis{0, 0, 1};
-    float turnRate = len(angSmooth_);
+    float turnRate = len(omegaApp);
     if (turnRate > 1e-5f) {
-        turnAxis = angSmooth_ * (1.0f / turnRate);
-        turnRate = std::min(turnRate, kMaxTurnRate);
+        turnAxis = omegaApp * (1.0f / turnRate);
     } else {
         turnRate = 0.0f;
     }
@@ -434,12 +449,12 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         for (std::uint32_t g = 0; g < nGear; ++g) prepareGear(in.outerGear[g], invRef, invS, gears[g]);
     }
 
-    struct HipBox { V3 c; V3 ax[3]; float lim[3]; V3 out; };
-    HipBox hips[kMaxHipGear];
+    struct LocalHipBox { V3 c; V3 ax[3]; float lim[3]; };
+    LocalHipBox hips[kMaxHipGear];
     std::uint32_t nHip = 0;
     for (std::uint32_t g = 0; g < std::min(in.hipGearCount, kMaxHipGear); ++g) {
         const OuterGearBox& hb = in.hipGear[g];
-        HipBox h;
+        LocalHipBox h;
         h.c = invRef.point(hb.c);
         if (!finite(h.c)) continue;
         h.ax[0] = unitOr(invRef.vec(hb.ax[0]), {1, 0, 0});
@@ -449,7 +464,6 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         h.lim[0] = std::max(hb.half.x * invS, 0.25f) + pad;
         h.lim[1] = std::max(hb.half.y * invS, 0.25f) + pad;
         h.lim[2] = std::max(hb.half.z * invS, 0.25f) + pad;
-        h.out = unitOr({h.c.x, h.c.y - 3.0f * invS, 0.0f}, {0.0f, -1.0f, 0.0f});
         hips[nHip++] = h;
     }
 
@@ -490,8 +504,8 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
 
     const float wet = clamp01(in.wetness);
     const float gravEff = kGravityAccel * p.gravity * (1.0f + p.wetWeight * wet) * invS;
-    const float dampAir = std::exp(-(p.damping + p.wetDamping * wet) * dtSub);
-    const float dampWater = std::exp(-p.waterDrag * dtSub);
+    const float dampAir = std::exp(-(p.damping + 0.55f * p.wetDamping * wet) * dtSub);
+    const float dampWater = std::exp(-(p.waterDrag * 0.35f) * dtSub);
     const float gustAmp = p.gustStrength * (1.0f - 0.72f * wet);
 
     const V3 upL = toBody(basis, {0.0f, 0.0f, 1.0f});
@@ -510,7 +524,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
 
     const float st01 = clamp01(p.stretchStiffness);
     const float stretchAlpha = ((1.0f - st01) * (1.0f - st01) * 4e-4f) / dt2;
-    const float bEff = clamp01(p.bendStiffness + std::max(p.wetStiffen, 0.0f) * wet);
+    const float bEff = clamp01(p.bendStiffness + 0.25f * std::max(p.wetStiffen, 0.0f) * wet);
     const float bendCompliance = bEff > 1e-4f ? (1.2e-6f / (bEff * bEff + 0.02f)) : 1e9f;
     const float bendAlpha = bendCompliance / dt2;
 
@@ -520,6 +534,11 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
     const float turnSub = turnRate * dtSub * inertia * kRotInertia;
     const M34 turnM = axisAngle(turnAxis, turnSub);
     const bool doTurn = turnSub > 1e-6f;
+    const float turnSubWater = std::min(turnSub, 0.045f) * 0.45f;
+    const M34 turnMWater = axisAngle(turnAxis, turnSubWater);
+    const bool doTurnWater = turnSubWater > 1e-6f;
+    V3 accelImpulseWater = accelImpulse * 0.45f;
+    if (accelImpulseWater.y > 0.0f) accelImpulseWater.y *= 0.15f;
 
     if (len2(in.hitKick) > 1e-4f && p.hitResponse > 0.0f) {
         const V3 dv = toBody(basis, in.hitKick) * (p.hitResponse * invS);
@@ -544,6 +563,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
     float maxShellPush = 0.0f, maxGearPush = 0.0f;
 
     for (int sub = 0; sub < substeps; ++sub) {
+        prevStepPos_ = pos_;
         const float frac = clamp01((simStart + dtSub * float(sub + 1)) / dt);
         const V3 gDir = unitOr(lerp(upPrevL, upL, frac), {0, 0, 1}) * -1.0f;
 
@@ -585,13 +605,14 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
             }
             V3 cur = pos_[i];
             V3 v = vel_[i];
-            if (doTurn) {
-                cur = motion == 1.0f ? turnM.vec(cur) : cur + (turnM.vec(cur) - cur) * motion;
-                v = motion == 1.0f ? turnM.vec(v) : v + (turnM.vec(v) - v) * motion;
+            const bool underWater = hasWater && (wzx * cur.x + wzy * cur.y + wzz * cur.z + wzt) < in.waterZ;
+            if (underWater ? doTurnWater : doTurn) {
+                const M34& tm = underWater ? turnMWater : turnM;
+                cur = motion == 1.0f ? tm.vec(cur) : cur + (tm.vec(cur) - cur) * motion;
+                v = motion == 1.0f ? tm.vec(v) : v + (tm.vec(v) - v) * motion;
             }
             oldPos_[i] = cur;
 
-            const bool underWater = hasWater && (wzx * cur.x + wzy * cur.y + wzz * cur.z + wzt) < in.waterZ;
             if (underWater) {
                 v = (v + frameVelL) * dampWater - frameVelL;
             } else {
@@ -599,8 +620,26 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
             }
             if (pinnedByGear_[i]) v *= std::exp(-p.gearFriction * 18.0f * dtSub);
 
-            V3 acc = underWater ? gDir * (-kGravityAccel * p.buoyancy * 0.35f * invS) : gDir * gravEff;
-            if (!underWater) {
+            V3 acc{};
+            if (underWater) {
+                const float buoy = std::clamp(p.buoyancy, 0.0f, 1.5f);
+                V3 gWater = gDir;
+                if (gWater.y > 0.0f) gWater.y = 0.0f;
+                const float netSink = (1.0f - buoy * 0.75f) * 0.14f;
+                const float drop = mesh_->dropFrac[i];
+                const float xL = mesh_->restPos[i].x;
+                acc = gWater * (kGravityAccel * p.gravity * netSink * invS);
+                acc.y -= (65.0f + 95.0f * buoy) * invS * (0.15f + 0.85f * drop);
+                const float uWaveN = 0.52f * std::sin(1.25f * simT - drop * 3.6f + xL * 0.045f) +
+                                     0.33f * std::sin(2.05f * simT - drop * 5.8f - xL * 0.060f + 1.4f) +
+                                     0.15f * std::sin(0.75f * simT - drop * 2.2f + xL * 0.030f + 2.7f);
+                const float uWaveX = 0.60f * std::sin(0.95f * simT - drop * 3.1f + 0.8f) +
+                                     0.40f * std::sin(1.65f * simT - drop * 4.9f + xL * 0.035f + 2.1f);
+                const float amp = 135.0f * invS * (0.20f + 0.80f * drop);
+                acc += norm_[i] * (amp * uWaveN);
+                acc.x += amp * 0.42f * uWaveX;
+            } else {
+                acc = gDir * gravEff;
                 acc += aeroAcc_[i] * (motion / mesh_->vertArea[i]);
                 if (gustBase > 0.1f * invS) {
                     const float drop = mesh_->dropFrac[i];
@@ -613,7 +652,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
                 if (p.restFollow > 0.001f) acc += (mesh_->restPos[i] - cur) * (p.restFollow * 25.0f);
             }
 
-            v += acc * dtSub + accelImpulse * motion;
+            v += acc * dtSub + (underWater ? accelImpulseWater : accelImpulse) * motion;
             const float spd = len(v);
             if (spd > kMaxSpeed) v *= kMaxSpeed / spd;
             vel_[i] = v;
@@ -668,9 +707,13 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
                     const float denom = w0 * len2(g0) + w1 * len2(g1) + w2 * len2(g2) + w3 * len2(g3) + bendAlpha;
                     if (denom < 1e-8f) continue;
                     float dLam = (-C - bendAlpha * bendLambda_[bi]) / denom;
-                    const float maxG = std::max({len(g0) * w0, len(g1) * w1, len(g2) * w2, len(g3) * w3, 1e-6f});
-                    const float maxLam = 0.25f / maxG;
-                    dLam = std::clamp(dLam, -maxLam, maxLam);
+
+                    auto far = [&](const V3& g, float w) { return !(len2(g) * w * w * dLam * dLam < 0.0624f); };
+                    if (far(g0, w0) || far(g1, w1) || far(g2, w2) || far(g3, w3) || !(std::fabs(dLam) < 2e5f)) {
+                        const float maxG = std::max({len(g0) * w0, len(g1) * w1, len(g2) * w2, len(g3) * w3, 1e-6f});
+                        const float maxLam = 0.25f / maxG;
+                        dLam = std::clamp(dLam, -maxLam, maxLam);
+                    }
                     bendLambda_[bi] += dLam;
                     pos_[b.e0] += g0 * (w0 * dLam);
                     pos_[b.e1] += g1 * (w1 * dLam);
@@ -793,8 +836,8 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
             }
 
             for (std::uint32_t hI = 0; hI < nHip; ++hI) {
-                const HipBox& hb = hips[hI];
-                const float o[3] = {dot(hb.out, hb.ax[0]), dot(hb.out, hb.ax[1]), dot(hb.out, hb.ax[2])};
+                const LocalHipBox& hb = hips[hI];
+                const V3 outRad = unitOr({hb.c.x, std::min(hb.c.y, -2.0f), 0.0f}, {0.0f, -1.0f, 0.0f});
                 for (std::size_t i = 0; i < n; ++i) {
                     const float fw = mesh_->freeWeight[i];
                     if (fw == 0.0f) continue;
@@ -807,15 +850,25 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
                     if (std::fabs(u[1]) >= hb.lim[1]) continue;
                     u[2] = dot(rel, hb.ax[2]);
                     if (std::fabs(u[2]) >= hb.lim[2]) continue;
-                    float t = 1e30f;
+                    float bestPen = 1e30f;
+                    V3 bestN = outRad;
+                    bool found = false;
                     for (int k = 0; k < 3; ++k) {
-                        if (std::fabs(o[k]) < 1e-4f) continue;
-                        t = std::min(t, ((o[k] > 0.0f ? hb.lim[k] : -hb.lim[k]) - u[k]) / o[k]);
+                        for (int s = -1; s <= 1; s += 2) {
+                            const V3 fn = hb.ax[k] * float(s);
+                            if (dot(fn, outRad) < -0.10f) continue;
+                            const float pen = hb.lim[k] - float(s) * u[k];
+                            if (pen > 0.0f && pen < bestPen) {
+                                bestPen = pen;
+                                bestN = fn;
+                                found = true;
+                            }
+                        }
                     }
-                    if (!(t > 0.0f) || t > 1e29f) continue;
-                    x += hb.out * std::min(t, 1.2f * fw * invS);
+                    if (!found) continue;
+                    x += bestN * std::min(bestPen, 1.8f * fw * invS);
                     contactMask_[i] |= 1u | 32u;
-                    contactNorm_[i] += hb.out;
+                    contactNorm_[i] += bestN;
                 }
             }
 
@@ -972,13 +1025,15 @@ void ClothSim::writeLocal(const M34&, float cameraDist, const SimParams& p,
     if (p.fadeEnd > p.fadeStart && cameraDist > p.fadeStart) {
         fade = clamp01((cameraDist - p.fadeStart) / (p.fadeEnd - p.fadeStart));
     }
+    const float alpha = std::clamp(accum_ / kStep, 0.0f, 1.0f);
+    const bool havePrev = prevStepPos_.size() == n;
     for (std::size_t i = 0; i < n; ++i) {
         if (fade >= 0.999f) {
             outProxyLocalPos[i] = mesh_->restPos[i];
             outProxyLocalNorm[i] = mesh_->restNormal[i];
             continue;
         }
-        V3 lp = mesh_->freeWeight[i] > 0.0f ? pos_[i] + vel_[i] * accum_ : pos_[i];
+        V3 lp = (mesh_->freeWeight[i] > 0.0f && havePrev) ? (prevStepPos_[i] + (pos_[i] - prevStepPos_[i]) * alpha) : pos_[i];
         V3 ln = unitOr(norm_[i], mesh_->restNormal[i]);
         if (fade > 0.0f) {
             lp = lp + (mesh_->restPos[i] - lp) * fade;

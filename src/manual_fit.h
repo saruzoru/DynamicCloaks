@@ -71,6 +71,10 @@ inline bool partitionLocal(const std::uint16_t* map,size_t vertices,
     for (size_t i=0;i<vertices;++i) if (map[i]<vertices) owned[map[i]]=1;
     return std::any_of(ids,ids+n,[&](auto v){return !owned[v];});
 }
+
+template<class V> void dropFiller(V& ids) {
+    while (ids.size()>=6 && std::equal(ids.end()-3,ids.end(),ids.end()-6)) ids.resize(ids.size()-3);
+}
 struct Mask {
     U name=0,top=0;
     unsigned nv=0;

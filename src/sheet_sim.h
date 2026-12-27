@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <emmintrin.h>
 #include <vector>
 
 namespace dc {
@@ -83,10 +84,14 @@ private:
     std::vector<Bind> bind_;
     std::vector<V3> out_, norm_;
     std::vector<V3> push_;
+    std::vector<V3> hipPush_;
+    std::vector<V3> hpWant_, hpTmp_;
+    std::vector<float> hpFloor_;
     std::vector<V3> collarOff_;
     std::vector<std::uint8_t> hint_;
     std::vector<M34> pose_;
     std::vector<V3> node_;
+    std::vector<__m128> turn_;
     std::vector<V3> detail_;
 
     std::vector<V3> hFin_[2], hGear_[2], hArm_[2], hLimb_[2];

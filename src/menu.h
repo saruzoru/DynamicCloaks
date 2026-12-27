@@ -6,12 +6,25 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace dcp::menu {
+enum class CapeState { Starting, Moving, Still, Failed };
+
+struct LiveCape {
+    std::uint32_t item = 0;
+    bool builtIn = false;
+    CapeMode mode = CapeMode::NoFit;
+    CapeState state = CapeState::Starting;
+    std::string reason;
+};
+
 struct LiveStats {
     std::uint32_t actors = 0;
     std::uint32_t cloaks = 0;
-    std::string playerCloak;
+    std::uint32_t moving = 0;
+    std::vector<LiveCape> playerCapes;
+    bool canDraw = true;
     std::string shellState = "none";
     std::uint32_t playerOuterGear = 0;
     std::uint32_t playerSandwiched = 0;
@@ -29,6 +42,7 @@ void Register();
 void RegisterEquipment();
 void ConfigureEquipment(bool loading);
 void PushStats(const LiveStats& s);
-bool PollConfig(Config& out, bool& reloadRequested);
+
+bool PollConfig(Config& out);
 
 }

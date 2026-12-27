@@ -11,37 +11,40 @@
 namespace dc {
 namespace {
 constexpr float kGravityAccel = 686.0f;
-constexpr float kStep = 1.0f / 120.0f;
-constexpr int kMaxSteps = 6;
+constexpr float kStep = 1.0f / 180.0f;
+constexpr int kMaxSteps = 9;
 constexpr int kIters = 6;
 constexpr float kTeleportDist = 80.0f;
+constexpr float kTeleportSpeed = 8000.0f;
 constexpr float kMaxSpeed = 500.0f;
 constexpr float kMaxFrameAccel = 1600.0f;
-constexpr float kMaxTurnRate = 5.0f;
+constexpr float kMaxTurnRate = 9.0f;
+constexpr float kMaxAngAccel = 45.0f;
 constexpr float kLinInertia = 1.0f;
 constexpr float kRotInertia = 1.0f;
 constexpr float kBobInertia = 1.0f;
-constexpr float kBobSmooth = 0.04f;
-constexpr float kMaxBobSpeed = 260.0f;
+constexpr float kBobSmooth = 0.025f;
+constexpr float kMaxBobSpeed = 420.0f;
 constexpr float kMaxBobAccel = 2500.0f;
 constexpr float kVelWindow = 0.09f;
 constexpr float kVelSmooth = 0.08f;
-constexpr float kAngSmooth = 0.05f;
+constexpr float kAngWindow = 0.04f;
+constexpr float kAngSmooth = 0.025f;
 constexpr float kPointRadius = 1.5f;
 constexpr float kMeshRoom = 3.0f;
 constexpr float kMaxGroundPush = 1.0f;
 constexpr float kMaxPush = 0.6f;
 
 constexpr float kDragN = 0.016f;
-constexpr float kDragN0 = 0.35f;
+constexpr float kDragN0 = 0.55f;
 constexpr float kDragT = 1.5f;
 constexpr float kAmbient = 60.0f;
 constexpr float kClingDrop = 0.75f;
-constexpr float kClingPull = 0.45f;
-constexpr float kClingFric = 12.0f;
-constexpr float kClingPeel = 40.0f;
+constexpr float kClingPull = 0.26f;
+constexpr float kClingFric = 6.0f;
+constexpr float kClingPeel = 14.0f;
 constexpr float kGust = 2.0f;
-constexpr float kCohere = 0.5f;
+constexpr float kCohere = 0.85f;
 constexpr float kRipple = 0.25f;
 constexpr float kCushDist = 5.0f;
 constexpr float kCush = 26.0f;
@@ -56,7 +59,7 @@ constexpr float kBentFrom = 0.36f, kBentFull = 0.60f;
 constexpr float kShearGive = 1.07f;
 constexpr float kShearFold = 0.72f;
 constexpr float kBendFirst = 0.17f;
-constexpr float kSideHold = 30.0f;
+constexpr float kSideHold = 2.5f;
 constexpr float kLieFrom = 0.50f;
 constexpr float kLieFull = 0.80f;
 constexpr float kLieRest = 25.0f;
@@ -73,9 +76,25 @@ constexpr float kAirFull = 0.10f;
 constexpr float kAirRiseFrom = 60.0f;
 constexpr float kAirRiseFull = 200.0f;
 constexpr float kRiseRelease = 0.5f;
+
+constexpr float kLandArm = 0.20f;
+constexpr float kLandSmooth = 0.075f;
+constexpr float kMaxLandAccel = 1900.0f;
+constexpr float kAirGrace = 0.015f;
+constexpr float kBankFree = 1.3f;
+constexpr float kRuleSpeed = 150.0f;
 constexpr float kRiseTop = 0.3f;
 constexpr float kRiseHem = 1.0f;
-constexpr float kBendNext = 0.57f;
+constexpr float kBendNext = 0.26f;
+
+inline float smootherstep(float a, float b, float x) {
+    const float t = std::clamp((x - a) / std::max(b - a, 1e-6f), 0.0f, 1.0f);
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+inline float collarHoldMotion(float restMinusClamp) {
+    return smootherstep(0.0f, 22.0f, -restMinusClamp);
+}
 
 inline float clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
 inline float smoothstep(float a, float b, float x) {
@@ -224,7 +243,7 @@ bool RigSim::init(const std::vector<V3>& restPos, const std::vector<int>& hierPa
     for (std::size_t i = 0; i < n; ++i) {
         drop_[i] = H > 1e-3f ? clamp01((zTop - rest_[i].z) / H) : 0.0f;
         const float up = 1.0f - drop_[i];
-        sideHold_[i] = 1.0f - std::exp(-kSideHold * up * up * kStep);
+        sideHold_[i] = 1.0f - std::exp(-kSideHold * up * up * up * kStep);
         if (parent_[i] >= 0) {
             invMass_[i] = 1.0f;
             parentLen_[i] = len(rest_[i] - rest_[parent_[i]]);
@@ -371,7 +390,7 @@ bool RigSim::init(const std::vector<V3>& restPos, const std::vector<int>& hierPa
             const int gp = parent_[par];
             const V3 ref = unitOr(rest_[par] - (gp >= 0 ? rest_[gp] : anchor_[par]), {0, 0, -1});
             restAngle = std::acos(std::clamp(dot(link, ref), -1.0f, 1.0f));
-            extra = 0.96f;
+            extra = 1.31f;
         } else {
             extra = 1.40f;
         }
@@ -383,6 +402,7 @@ bool RigSim::init(const std::vector<V3>& restPos, const std::vector<int>& hierPa
     vel_.assign(n, V3{});
     shownVel_.assign(n, V3{});
     stepStart_.assign(n, V3{});
+    prevStepPos_ = rest_;
     contact_.assign(n, 0);
     contactN_.assign(n, V3{});
     init_ = true;
@@ -409,6 +429,7 @@ void RigSim::reset() {
     if (!init_) return;
     pos_ = rest_;
     old_ = rest_;
+    prevStepPos_ = rest_;
     std::fill(vel_.begin(), vel_.end(), V3{});
     std::fill(shownVel_.begin(), shownVel_.end(), V3{});
     accum_ = 0.0f;
@@ -417,6 +438,8 @@ void RigSim::reset() {
     hipSlope_ = 0.0f;
     free_ = 0.0f;
     airTime_ = 0.0f;
+    airGrace_ = 0.0f;
+    land_ = fastZ_ = usedZ_ = 0.0f;
     hasPrev_ = false;
     resync_ = false;
     hasVel_ = false;
@@ -424,6 +447,7 @@ void RigSim::reset() {
     histCount_ = 0;
     velSmooth_ = {};
     angSmooth_ = {};
+    prevAngVel_ = {};
     bobVel_ = {};
 }
 
@@ -453,13 +477,14 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     if (resync) velSmooth_ = {};
 
     const V3 org = ref.trans();
-    const bool teleported = len(org - prevRef_.trans()) > kTeleportDist;
+    const bool teleported = len(org - prevRef_.trans()) > std::max(kTeleportDist, kTeleportSpeed * dt);
     if (teleported || resync) {
         histCount_ = 0;
         hasVel_ = false;
         hasBob_ = false;
         bobVel_ = {};
         angSmooth_ = {};
+        prevAngVel_ = {};
     }
     V3 rotVec{};
     if (!teleported) {
@@ -509,18 +534,26 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
         const int al = lagged_ ? 1 : 0;
         int m = 0;
         float T = 0.0f;
-        V3 rotSum{};
         while (m < nd && T < kVelWindow) {
             T += histDt_[m + al];
-            rotSum += histRot_[m];
             ++m;
         }
+        int mAng = 0;
+        float TAng = 0.0f;
+        V3 rotSum{};
+        while (mAng < nd && TAng < kAngWindow) {
+            TAng += histDt_[mAng + al];
+            rotSum += histRot_[mAng];
+            ++mAng;
+        }
         const float invT = 1.0f / std::max(T, 1e-4f);
+        const float invTAng = 1.0f / std::max(TAng, 1e-4f);
         const V3 vWin = (histPos_[0] - histPos_[m]) * invT;
-        const V3 wWin = rotSum * invT;
+        const V3 wWin = rotSum * invTAng;
         if (!hasVel_) {
             velSmooth_ = vWin;
             angSmooth_ = wWin;
+            prevAngVel_ = wWin;
             hasVel_ = true;
         } else {
             const V3 prev = velSmooth_;
@@ -532,6 +565,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
         }
     } else {
         angSmooth_ = {};
+        prevAngVel_ = {};
     }
     const V3 frameVelL = toBody(basis, velSmooth_) * invS;
 
@@ -559,11 +593,51 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
         hasBob_ = false;
     }
 
+    if (in.inAir) airGrace_ = kAirGrace;
+    else airGrace_ = std::max(0.0f, airGrace_ - dt);
+    const bool inAirEff = in.inAir || airGrace_ > 0.0f;
+
+    land_ = inAirEff ? std::min(1.0f, land_ + dt / kLandArm) : land_ * std::exp(-dt / kRiseRelease);
+    if (teleported || resync || (!inAirEff && land_ < 0.01f)) land_ = 0.0f;
+    const float landed = inAirEff ? 0.0f : land_ * land_;
+    {
+        const float slowZ = velSmooth_.z + (hasBob_ ? in.rootWorld.vec(bobVel_).z : 0.0f);
+        if (teleported || resync || histCount_ < 2) {
+            fastZ_ = usedZ_ = slowZ;
+        } else {
+            const float dtPair = std::max(lagged_ ? histDt_[1] : dt, 1e-4f);
+            fastZ_ += ((org.z - prevRef_.trans().z) / dtPair - fastZ_) * (1.0f - std::exp(-dt / kLandSmooth));
+            if (landed > 0.0f) {
+                const float lim = kMaxLandAccel * dt;
+                const float d = std::clamp(slowZ + (fastZ_ - slowZ) * landed - usedZ_, -lim, lim);
+                usedZ_ += d;
+                dVel.z = d;
+                dBobW.z = 0.0f;
+            } else {
+                usedZ_ = inAirEff ? fastZ_ : slowZ;
+            }
+        }
+    }
+    V3 frameVel = velSmooth_;
+    if (landed > 0.0f) frameVel.z += (usedZ_ - velSmooth_.z) * landed;
+
+    V3 omegaApp = angSmooth_;
+    {
+        const float omLen = len(omegaApp);
+        if (omLen > kMaxTurnRate) omegaApp *= kMaxTurnRate / omLen;
+    }
+    V3 dOmega = omegaApp - prevAngVel_;
+    {
+        const float dLim = kMaxAngAccel * dt;
+        const float dl = len(dOmega);
+        if (dl > dLim && dl > 1e-6f) dOmega *= dLim / dl;
+    }
+    prevAngVel_ = omegaApp;
+
     V3 turnAxis{0, 0, 1};
-    float turnRate = len(angSmooth_);
+    float turnRate = len(omegaApp);
     if (turnRate > 1e-5f) {
-        turnAxis = angSmooth_ * (1.0f / turnRate);
-        turnRate = std::min(turnRate, kMaxTurnRate);
+        turnAxis = omegaApp * (1.0f / turnRate);
     } else {
         turnRate = 0.0f;
     }
@@ -572,6 +646,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     if (teleported) {
         pos_ = rest_;
         old_ = rest_;
+        prevStepPos_ = rest_;
         std::fill(vel_.begin(), vel_.end(), V3{});
         std::fill(shownVel_.begin(), shownVel_.end(), V3{});
     }
@@ -608,21 +683,33 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     }
     if (shellHint_.size() != n) shellHint_.assign(n, 0);
 
+    const float wzx = ref.m[2][0], wzy = ref.m[2][1], wzz = ref.m[2][2], wzt = ref.m[2][3];
+    const bool hasWater = in.waterZ > -1e29f;
+    const bool actorInWater = hasWater && (wzt < in.waterZ + 28.0f);
     const V3 downL = unitOr(toBody(basis, {0.0f, 0.0f, 1.0f}), {0, 0, 1}) * -1.0f;
     const float bent = dense_ ? smoothstep(kBentFrom, kBentFull, downL.y) * smoothstep(0.30f, 0.50f, -downL.z) : 0.0f;
     float hipZ = 0.0f, slope = 0.0f;
-    if (in.hasShell && (bent > 0.0f || hipSlope_ > 0.0f)) {
+    if (actorInWater) {
+        slope = 0.0f;
+    } else if (in.hasShell && (bent > 0.0f || hipSlope_ > 0.0f)) {
         hipZ = invRef.point(in.shellBones[0].trans()).z;
-        slope = bent * downL.y / std::max(-downL.z, 0.3f);
+        const float swimFade = 1.0f - smoothstep(0.75f, 0.92f, downL.y);
+        slope = std::min(bent * downL.y / std::max(-downL.z, 0.3f), 0.85f) * swimFade;
         if (!std::isfinite(hipZ) || !std::isfinite(slope)) hipZ = slope = 0.0f;
     }
     hipSlope_ += (slope - hipSlope_) * (1.0f - std::exp(-dt / kBentEase));
     if (teleported || hipSlope_ < 1e-3f) hipSlope_ = slope;
     const float hipSlope = hipSlope_;
     auto wing = [&](std::uint32_t i) { return smoothstep(kWingFrom, kWingFull, std::fabs(rest_[i].x) / invS); };
-    auto forwardLimit = [&](std::uint32_t i, float z) {
+    auto forwardLimit = [&](std::uint32_t i, float z, float xNow) {
         const float in = farOut_ > 0.0f ? farOut_ * wing(i) * std::max(gap_[i] - kFarKeep, 0.0f) : 0.0f;
-        return rest_[i].y + in + (kFwdRoom0 + kFwdRoom1 * drop_[i]) * invS + std::max(hipZ - z, 0.0f) * hipSlope;
+        if (actorInWater) {
+            return rest_[i].y - 1.5f * invS;
+        }
+
+        const float torsoBand = 1.0f - smoothstep(12.0f * invS, 26.0f * invS, std::fabs(xNow));
+        const float flankRoom = (dense_ ? 12.0f : 6.0f) * invS * (1.0f - torsoBand);
+        return rest_[i].y + in + (kFwdRoom0 + kFwdRoom1 * drop_[i]) * invS + flankRoom + std::max(hipZ - z, 0.0f) * hipSlope;
     };
     const float shellMargin = (p.bodyMargin + (dense_ ? 0.4f : kMeshRoom)) * invS;
 
@@ -651,24 +738,10 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
         }
     }
 
-    struct HipBox { V3 c; V3 ax[3]; float lim[3]; V3 out; };
-    HipBox hips[kMaxHipGear];
-    std::uint32_t nHip = 0;
-    for (std::uint32_t g = 0; g < std::min(in.hipGearCount, kMaxHipGear); ++g) {
-        const OuterGearBox& hb = in.hipGear[g];
-        HipBox h;
-        h.c = invRef.point(hb.c);
-        if (!finite(h.c)) continue;
-        h.ax[0] = unitOr(invRef.vec(hb.ax[0]), {1, 0, 0});
-        h.ax[1] = unitOr(invRef.vec(hb.ax[1]), {0, 1, 0});
-        h.ax[2] = unitOr(invRef.vec(hb.ax[2]), {0, 0, 1});
-        const float pad = (p.gearMargin + kPointRadius) * invS;
-        h.lim[0] = std::max(hb.half.x * invS, 0.25f) + pad;
-        h.lim[1] = std::max(hb.half.y * invS, 0.25f) + pad;
-        h.lim[2] = std::max(hb.half.z * invS, 0.25f) + pad;
-        h.out = {0,-1,0};
-        hips[nHip++] = h;
-    }
+    HipCapsule hipCaps[kMaxHipGear];
+    const std::uint32_t nHip = buildHipCapsules(in.hipGear, in.hipGearCount, invRef, invS,
+                                                (std::min(p.gearMargin, 0.75f) + 0.95f) * invS, 6.0f * invS,
+                                                hipCaps, kMaxHipGear);
 
     int steps = int((accum_ + dt) / kStep + 1e-3f);
     if (steps > kMaxSteps) {
@@ -696,15 +769,19 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
 
     const float settle = dense_ && steadyShoulders_ ?
         0.22f * clamp01((clampZ_ - spineZ_) * .125f) * clamp01(1.f - len(velSmooth_) / 60.f) : 0.f;
-    const float dampAir = std::exp(-(0.2f * p.damping + p.wetDamping * wet + kLieDamp * lying + settle) * h);
-    const float dampWater = std::exp(-p.waterDrag * h);
+    const float dampAir = std::exp(-(0.2f * p.damping + 0.45f * p.wetDamping * wet + kLieDamp * lying + settle) * h);
+    const float dampWater = std::exp(-(p.waterDrag * 0.35f) * h);
 
     const float lull = 1.0f + 0.45f * std::sin(in.simTime * 0.61f + 0.3f) * std::sin(in.simTime * 0.23f + 1.9f) +
                        0.2f * std::sin(in.simTime * 1.37f);
-    V3 airL = toBody(basis, in.windWorld * (p.windResponse * lull) - velSmooth_ * p.moveWind) * invS;
+    V3 airL = toBody(basis, in.windWorld * (p.windResponse * lull) - frameVel * p.moveWind) * invS;
 
-    if (in.inAir && liftOk_ && p.moveWind < 1.0f && velSmooth_.z < 0.0f)
-        airL += toBody(basis, V3{0.0f, 0.0f, -velSmooth_.z * (1.0f - p.moveWind)}) * invS;
+    if (liftOk_ && frameVel.z < 0.0f) {
+        const float fallWind = smoothstep(40.0f, 220.0f, -frameVel.z);
+        const float airShare = std::max(p.moveWind, p.moveWind + (0.90f - p.moveWind) * fallWind);
+        const float extraZ = airShare - p.moveWind;
+        if (extraZ > 0.0f) airL += toBody(basis, V3{0.0f, 0.0f, -frameVel.z * extraZ}) * invS;
+    }
     airL *= 1.0f - kLieCalm * lying;
     {
         const float al = len(airL), lim = p.maxAirSpeed * invS;
@@ -713,14 +790,20 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     }
     const float airMag = len(airL) * sc;
 
-    airTime_ = in.inAir ? airTime_ + dt : 0.0f;
+    airTime_ = inAirEff ? airTime_ + dt : 0.0f;
     const float fade = std::exp(-dt / kRiseRelease);
     const float airUp = dot(airL, gDir * -1.0f) * sc;
-    const float lift = in.inAir ? smoothstep(kAirRiseFrom, kAirRiseFull, airUp) : smoothstep(kRiseFrom, kRiseFull, airUp);
+    const float lift = inAirEff ? smoothstep(kAirRiseFrom, kAirRiseFull, airUp)
+                                : smoothstep(kRiseFrom, kRiseFull, airUp);
     rise_ = liftOk_ ? std::max(lift, rise_ * fade) : 0.0f;
-    free_ = liftOk_ ? std::max(in.inAir ? smoothstep(kAirFrom, kAirFull, airTime_) : 0.0f, free_ * fade) : 0.0f;
+    free_ = liftOk_ ? std::max(inAirEff ? smoothstep(kAirFrom, kAirFull, airTime_) : 0.0f, free_ * fade) : 0.0f;
     if (teleported) rise_ = free_ = airTime_ = 0.0f;
     const float ease = std::max(rise_, free_);
+    const float groundFade = inAirEff ? 0.0f : (1.0f - smoothstep(0.05f, 0.25f, ease)) * (1.0f - lying);
+    const float lateralDrag = 1.0f;
+
+    const float stiffW = actorInWater ? 0.0f : std::max(p.wetStiffen, 0.0f) * wet;
+    const float bendPull = 0.025f + 0.24f * clamp01(p.bendStiffness + 0.22f * stiffW);
 
     const float windGate = smoothstep(8.0f, 50.0f, airMag);
     const float gustAmp = airMag * p.gustStrength * kGust * (1.0f - 0.72f * wet) * windGate * invS;
@@ -730,11 +813,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
 
     const float ambAcc = kAmbient * p.gustStrength * (1.0f - 0.72f * wet) * invS;
 
-    const float stiffW = std::max(p.wetStiffen, 0.0f) * wet;
     const float cling = clamp01(p.wetStick) * wet;
-
-    const float bendPull = 0.03f + 0.25f * clamp01(p.bendStiffness + stiffW);
-    const float foldTighten = clamp01(0.6f * stiffW);
 
     const float standShare = 1.0f - kClingDrop * cling;
     const float clingAcc = kClingPull * cling * gravEff;
@@ -750,17 +829,26 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     const float turnStep = turnRate * h * inertiaNow * kRotInertia;
     const M34 turnM = axisAngle(turnAxis, turnStep);
     const bool doTurn = turnStep > 1e-6f;
+    const float turnStepWater = std::min(turnStep, 0.045f) * 0.45f;
+    const M34 turnMWater = axisAngle(turnAxis, turnStepWater);
+    const bool doTurnWater = turnStepWater > 1e-6f;
+    V3 accelImpulseWater = accelImpulse * 0.45f;
+    if (accelImpulseWater.y > 0.0f) accelImpulseWater.y *= 0.15f;
+    V3 omegaWater = omegaApp;
+    {
+        const float ow = len(omegaWater);
+        if (ow > 3.8f && ow > 1e-6f) omegaWater *= 3.8f / ow;
+    }
 
     V3 hitDv{};
     if (len2(in.hitKick) > 1e-4f && p.hitResponse > 0.0f) hitDv = toBody(basis, in.hitKick) * (p.hitResponse * invS);
 
-    const float wzx = ref.m[2][0], wzy = ref.m[2][1], wzz = ref.m[2][2], wzt = ref.m[2][3];
-    const bool hasWater = in.waterZ > -1e29f;
     const float groundMargin = p.groundMargin * invS;
     const float gearMargin = p.gearMargin * invS;
     const float feath = (dense_ ? 4.0f : 2.0f) * invS;
 
     for (int s = 0; s < steps; ++s) {
+        prevStepPos_ = pos_;
         stepStart_ = pos_;
         const float simT = in.simTime + h * float(s);
 
@@ -779,25 +867,79 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
 
         for (std::uint32_t i : order_) {
             V3 cur = pos_[i];
-            const float motion = steadyShoulders_ ? shoulderMotion(rest_[i].z - clampZ_) : 1.0f;
-            if (motion == 0.0f) {
+            const float motion = steadyShoulders_ ? collarHoldMotion(rest_[i].z - clampZ_) : 1.0f;
+            if (motion <= 1e-4f) {
                 old_[i] = pos_[i] = rest_[i];
                 vel_[i] = contactN_[i] = {};
                 contact_[i] = 0;
                 continue;
             }
             V3 v = vel_[i] + (s == 0 ? hitDv * motion : V3{});
-            if (doTurn) {
-                cur = motion == 1.0f ? turnM.vec(cur) : cur + (turnM.vec(cur) - cur) * motion;
-                v = motion == 1.0f ? turnM.vec(v) : v + (turnM.vec(v) - v) * motion;
-            }
             const bool underWater = hasWater && (wzx * cur.x + wzy * cur.y + wzz * cur.z + wzt) < in.waterZ;
+            const bool inWat = underWater || actorInWater;
+            if (inWat ? doTurnWater : doTurn) {
+                const M34& tm = inWat ? turnMWater : turnM;
+                cur = motion == 1.0f ? tm.vec(cur) : cur + (tm.vec(cur) - cur) * motion;
+                v = motion == 1.0f ? tm.vec(v) : v + (tm.vec(v) - v) * motion;
+            }
             V3 acc{};
             if (underWater) {
-                v = (v + frameVelL) * dampWater - frameVelL;
-                acc = gDir * (-kGravityAccel * p.buoyancy * 0.35f * invS);
+                const float buoy = std::clamp(p.buoyancy, 0.0f, 1.5f);
+                V3 gWater = gDir;
+                if (gWater.y > 0.0f) gWater.y = 0.0f;
+                const float netSink = (1.0f - buoy * 0.75f) * 0.14f;
+                acc = gWater * (kGravityAccel * p.gravity * netSink * invS);
+                acc.y -= (65.0f + 95.0f * buoy) * invS * (0.15f + 0.85f * drop_[i]);
+                const V3 rVec{cur.x, cur.y, cur.z - spineZ_};
+                V3 sweep = cross(omegaWater, rVec) * -1.05f;
+                if (sweep.y > 0.0f) sweep.y = 0.0f;
+                const float sl = len(sweep);
+                if (sl > 220.0f * invS && sl > 1e-6f) sweep *= (220.0f * invS) / sl;
+                const V3 nrm = nrm_[i];
+                if (len2(nrm) > 0.5f) {
+                    const V3 waterRel = frameVelL * -1.0f + sweep - v;
+                    const float wn = dot(waterRel, nrm);
+                    const V3 wt = waterRel - nrm * wn;
+                    const float kWaterN = p.waterDrag * 0.30f + 0.032f * std::fabs(wn) * sc;
+                    v += nrm * (wn * (1.0f - 1.0f / (1.0f + kWaterN * h)));
+                    v += wt * (1.0f - std::exp(-(p.waterDrag * 0.16f) * h));
+                    const float swimSpeed = len(frameVelL) * sc;
+                    const float waveBoost = 1.0f + 0.65f * clamp01(swimSpeed / 180.0f);
+                    const float drop = drop_[i], xL = rest_[i].x * sc;
+                    const float uWaveN = 0.52f * std::sin(1.25f * simT - drop * 3.6f + xL * 0.045f) +
+                                         0.33f * std::sin(2.05f * simT - drop * 5.8f - xL * 0.060f + 1.4f) +
+                                         0.15f * std::sin(0.75f * simT - drop * 2.2f + xL * 0.030f + 2.7f);
+                    const float uWaveX = 0.60f * std::sin(0.95f * simT - drop * 3.1f + 0.8f) +
+                                         0.40f * std::sin(1.65f * simT - drop * 4.9f + xL * 0.035f + 2.1f);
+                    const float amp = 145.0f * waveBoost * invS * (0.20f + 0.80f * drop);
+                    acc += nrm * (amp * uWaveN);
+                    acc.x += amp * 0.42f * uWaveX;
+                } else {
+                    const V3 relBase = frameVelL - sweep;
+                    v = (v + relBase) * dampWater - relBase;
+                }
             } else {
                 v *= dampAir;
+                v.x *= lateralDrag;
+
+                if (inertiaNow > 0.0f) {
+                    const V3 rVec{cur.x, cur.y, cur.z - spineZ_};
+                    if (len2(dOmega) > 1e-10f) {
+                        V3 eulerDv = cross(dOmega, rVec) * (inertiaNow * stepShare * motion * 0.22f);
+                        const float eLim = 140.0f * invS * stepShare;
+                        const float el = len(eulerDv);
+                        if (el > eLim && el > 1e-6f) eulerDv *= eLim / el;
+                        v += eulerDv;
+                    }
+                    if (turnRate > 1e-4f) {
+                        V3 cent = cross(omegaApp, cross(omegaApp, rVec)) * (-inertiaNow * 0.30f * motion);
+                        const float cLim = 1.0f * gravEff;
+                        const float cl = len(cent);
+                        if (cl > cLim && cl > 1e-6f) cent *= cLim / cl;
+                        acc += cent;
+                        acc += cross(omegaApp, v) * (inertiaNow * 0.25f * motion);
+                    }
+                }
                 const V3 rel = airL * motion - v;
                 const V3 nrm = nrm_[i];
                 if (len2(nrm) > 0.5f) {
@@ -825,22 +967,26 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     const float kAir = 0.8f + 0.0035f * len(rel) * sc;
                     v += rel * (1.0f - std::exp(-kAir * h));
                 }
-                acc = gDir * gravEff + V3{standOff_[i].x, standOff_[i].y * (farOut_ > 0.0f ? 1.0f - kFarLoose * farOut_ * wing(i) : 1.0f), 0.0f} * (gravEff * standShare);
+                acc += gDir * gravEff + V3{standOff_[i].x, standOff_[i].y * (farOut_ > 0.0f ? 1.0f - kFarLoose * farOut_ * wing(i) : 1.0f), 0.0f} * (gravEff * standShare);
                 acc.y += clingAcc * (0.35f + 0.65f * drop_[i]);
 
-                const float gap = forwardLimit(i, cur.z) - cur.y;
+                const float gap = forwardLimit(i, cur.z, cur.x) - cur.y;
                 if (v.y > 0.0f && gap < kCushDist * invS) {
                     const float c = 1.0f - std::max(gap, 0.0f) / (kCushDist * invS);
                     v.y /= 1.0f + kCush * c * c * h;
                 }
             }
-            v += acc * h + accelImpulse * motion;
+            v += acc * h + (inWat ? accelImpulseWater : accelImpulse) * motion;
             const float spd = len(v);
             if (spd > kMaxSpeed) v *= kMaxSpeed / spd;
 
-            V3 drift = (rest_[i] - cur) * restPull;
+            V3 drift = (rest_[i] - cur) * (underWater ? restPull * 0.15f : restPull);
 
-            drift.x += (rest_[i].x - cur.x) * sideHold_[i];
+            drift.x += (rest_[i].x - cur.x) * (underWater ? sideHold_[i] * 0.25f : sideHold_[i]);
+            if (motion < 1.0f) {
+                const float holdK = (1.0f - motion) * (1.0f - motion);
+                drift += (rest_[i] - cur) * (holdK * 0.25f);
+            }
             if (lying > 0.0f) {
                 const float dl = len(drift), lim = kLieDriftSpeed * invS * h;
                 if (dl > lim) drift *= lim / dl;
@@ -856,15 +1002,18 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 const int par = parent_[i];
 
                 const bool parFree = par >= 0 && invMass_[par] > 0.0f &&
-                                     (!steadyShoulders_ || rest_[par].z < clampZ_);
+                                     (!steadyShoulders_ || collarHoldMotion(rest_[par].z - clampZ_) > 0.02f);
                 const V3 pp = par >= 0 ? pos_[par] : anchor_[i];
                 const V3 d = pos_[i] - pp;
                 const float L = len(d);
                 if (L < 1e-6f) continue;
                 const V3 corr = d * ((L - parentLen_[i]) / L);
                 if (parFree) {
-                    pos_[i] -= corr * 0.5f;
-                    pos_[par] += corr * 0.5f;
+                    const float wi = invMass_[i] * (steadyShoulders_ ? std::max(0.05f, collarHoldMotion(rest_[i].z - clampZ_)) : 1.0f);
+                    const float wp = invMass_[par] * (steadyShoulders_ ? std::max(0.05f, collarHoldMotion(rest_[par].z - clampZ_)) : 1.0f);
+                    const float wSum = wi + wp;
+                    pos_[i] -= corr * (wi / wSum);
+                    pos_[par] += corr * (wp / wSum);
                 } else {
                     pos_[i] -= corr;
                 }
@@ -923,7 +1072,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 const int par = parent_[i];
                 const V3 pp = par >= 0 ? pos_[par] : anchor_[i];
                 V3 ref;
-                const float cMin = bendMin_[i] + (1.0f - bendMin_[i]) * foldTighten;
+                float cMin = bendMin_[i];
                 if (par >= 0 && invMass_[par] > 0.0f) {
                     const int gp = parent_[par];
                     ref = unitOr(pp - (gp >= 0 ? pos_[gp] : anchor_[par]), {0, 0, -1});
@@ -936,36 +1085,64 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 const float c = dot(d, ref) / L;
                 if (c >= cMin) continue;
                 const V3 side = unitOr(d - ref * dot(d, ref), {0, -1, 0});
-                pos_[i] = pp + (ref * cMin + side * std::sqrt(1.0f - cMin * cMin)) * L;
+                const V3 dir = ref * cMin + side * std::sqrt(1.0f - cMin * cMin);
+                pos_[i] = pp + dir * L;
             }
 
-            if (dense_ && gDir.z<-.12f) {
-                const float upright=smoothstep(.55f,.9f,-gDir.z)*(1.f-lying);
+            if (dense_ && groundFade > 0.0f && gDir.z < -0.25f) {
+                const float upright = smoothstep(0.55f, 0.9f, -gDir.z) * groundFade;
+                for (auto i : order_) {
+                    const int par = parent_[i];
+                    const V3 pp = par >= 0 ? pos_[par] : anchor_[i];
+                    const float drop = (par >= 0 ? rest_[par].z : anchor_[i].z) - rest_[i].z;
+                    if (drop < 0.5f || (hasWater && ref.point(pos_[i]).z < in.waterZ)) continue;
+                    const V3 d = pos_[i] - pp;
+                    const float minDown = -0.35f * drop;
+                    if (-d.z < minDown) {
+                        const float deficit = minDown + d.z;
+                        const float fixZ = deficit * upright * 0.25f;
+                        pos_[i].z -= fixZ;
+                        old_[i].z -= fixZ * 0.5f;
+                    }
+                }
+            }
 
-                const float bank=smoothstep(.12f,.45f,-gDir.z)*(1.f-lying)*(1.f-ease);
-                for (auto i:order_) {
-                    const int par=parent_[i];
-                    const V3 pp=par>=0 ? pos_[par] : anchor_[i];
-                    const float drop=(par>=0 ? rest_[par].z : anchor_[i].z)-rest_[i].z;
-                    if (drop<.5f || (hasWater && ref.point(pos_[i]).z<in.waterZ)) continue;
-                    auto d=pos_[i]-pp;
+            if (dense_) {
+                const float wetCurve = std::max(wet, actorInWater ? 1.0f : 0.0f);
+                const float smoothK = 0.05f + 0.04f * wetCurve;
+                const float boundScale = 0.55f - 0.20f * wetCurve;
+                for (const auto i : order_) {
+                    const int par = parent_[i];
+                    if (par < 0 || invMass_[par] <= 0.f) continue;
+                    const int gp = parent_[par];
+                    if (gp < 0 || invMass_[gp] <= 0.f) continue;
+                    if (holdW_[i] > 0.05f || holdW_[par] > 0.05f || holdW_[gp] > 0.05f) continue;
+                    const V3 bend = (pos_[i] - pos_[par]) - (pos_[par] - pos_[gp]);
+                    const float bound = boundScale * parentLen_[i];
+                    const float sq = len2(bend);
+                    if (sq <= bound * bound) continue;
+                    V3 fix = bend * (smoothK * (1.f - bound / std::sqrt(sq)));
+                    const float fl = len(fix), flim = 0.15f * parentLen_[i];
+                    if (fl > flim && fl > 1e-6f) fix *= flim / fl;
+                    pos_[i] -= fix;
+                    pos_[par] += fix * 2.f;
+                    pos_[gp] -= fix;
+                }
+            }
 
-                    const float down=drop*((.45f-.12f*drop_[i])*(1.f-ease)-rise_*(kRiseTop+(kRiseHem-kRiseTop)*drop_[i]));
-                    auto descend=[&](V3 axis,float target,float blend) {
-                        const float old=dot(d,axis);
-                        if (old>=target || blend<=0) return;
-                        const float next=old+(target-old)*blend;
-                        auto side=d-axis*old;
-                        const float r2=len2(side);
-                        if (r2>.001f) side*=std::sqrt(std::clamp(1.f+(old*old-next*next)/r2,.25f,1.21f));
-                        d=side+axis*next;
-                    };
-                    descend({0,0,-1},down,upright);
-
-                    const V3 mid=d;
-                    descend(gDir,.26f*drop,bank);
-                    old_[i]+=d-mid;
-                    pos_[i]=pp+d;
+            if (dense_) for (const auto& l : side_) {
+                const float width = rest_[l.b].x - rest_[l.a].x;
+                if (std::abs(width) > 0.55f * l.rest) {
+                    const float sign = width > 0.f ? 1.f : -1.f;
+                    const float dx = pos_[l.b].x - pos_[l.a].x;
+                    const float close = 0.25f * std::abs(width) - sign * dx;
+                    if (close <= 0.f) continue;
+                    const float wa = invMass_[l.a], wb = invMass_[l.b];
+                    const float moveX = sign * close * (0.45f / (wa + wb));
+                    pos_[l.a].x -= moveX * wa;
+                    pos_[l.b].x += moveX * wb;
+                    old_[l.a].x -= moveX * (0.5f * wa);
+                    old_[l.b].x += moveX * (0.5f * wb);
                 }
             }
 
@@ -973,9 +1150,12 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 V3& x = pos_[i];
 
                 if (steadyShoulders_) {
-                    const float motion = shoulderMotion(rest_[i].z - clampZ_);
-                    if (motion == 0.0f) x = rest_[i];
-                    else if (motion < 1.0f) x += (rest_[i] - x) * (0.005f * (1.0f - motion));
+                    const float motion = collarHoldMotion(rest_[i].z - clampZ_);
+                    if (motion <= 1e-4f) x = rest_[i];
+                    else if (motion < 1.0f) {
+                        const float k = (1.0f - motion) * (1.0f - motion);
+                        x += (rest_[i] - x) * (0.04f * k);
+                    }
                 }
 
                 const float gearW = holdW_[i] * ((contact_[i] & 4u) ? 0.25f : 1.0f);
@@ -1009,33 +1189,32 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     }
                 }
 
-                const float fwdLim = forwardLimit(i, x.z);
+                const float fwdLim = forwardLimit(i, x.z, x.x);
                 if (x.y > fwdLim) {
-                    x.y = fwdLim;
+                    x.y -= std::min(x.y - fwdLim, 2.5f * kMaxPush * invS);
                     contact_[i] |= 1u;
                     contactN_[i] += V3{0.0f, -1.0f, 0.0f};
                 }
 
-                for (std::uint32_t hI = 0; hI < nHip; ++hI) {
-                    const HipBox& hb = hips[hI];
-                    const V3 rel = x - hb.c;
-                    float u[3];
-                    u[0] = dot(rel, hb.ax[0]);
-                    if (std::fabs(u[0]) >= hb.lim[0]) continue;
-                    u[1] = dot(rel, hb.ax[1]);
-                    if (std::fabs(u[1]) >= hb.lim[1]) continue;
-                    u[2] = dot(rel, hb.ax[2]);
-                    if (std::fabs(u[2]) >= hb.lim[2]) continue;
-                    float t = 1e30f;
-                    for (int k = 0; k < 3; ++k) {
-                        const float o = dot(hb.out, hb.ax[k]);
-                        if (std::fabs(o) < 1e-4f) continue;
-                        t = std::min(t, ((o > 0.0f ? hb.lim[k] : -hb.lim[k]) - u[k]) / o);
+                if (nHip > 0) {
+                    float bestLiftY = 0.0f, bestPushX = 0.0f;
+                    for (std::uint32_t hI = 0; hI < nHip; ++hI) {
+                        float ly = 0.0f, cy = 0.0f, px = 0.0f;
+                        if (drapeOverHipCapsule(x, rest_[i], hipCaps[hI], invS, ly, cy, px) && ly > bestLiftY) {
+                            bestLiftY = ly;
+                            bestPushX = px;
+                        }
                     }
-                    if (!(t > 0.0f) || t > 1e29f) continue;
-                    x.y -= std::min(t, kMaxPush * invS);
-                    contact_[i] |= 1u | 32u;
-                    contactN_[i] += V3{0.0f, -1.0f, 0.0f};
+                    if (bestLiftY > 0.0f) {
+                        const V3 before = x;
+                        V3 delta{bestPushX, -bestLiftY, 0.0f};
+                        const float dl = len(delta), lim = 1.0f * invS;
+                        if (dl > lim && dl > 1e-6f) delta *= lim / dl;
+                        x += delta;
+                        old_[i] += (x - before);
+                        contact_[i] |= 1u | 32u;
+                        contactN_[i] += unitOr(delta, {0.0f, -1.0f, 0.0f});
+                    }
                 }
 
                 for (std::uint32_t c = 0; c < nCaps; ++c) {
@@ -1060,7 +1239,10 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                         continue;
                     }
                     if (cc.arm || dense_) {
-                        const V3 nrm = dl > 1e-5f ? d * (1.0f / dl) : V3{0.0f, -1.0f, 0.0f};
+                        V3 nrm = dl > 1e-5f ? d * (1.0f / dl) : V3{0.0f, -1.0f, 0.0f};
+                        if (actorInWater && nrm.y > 0.05f) {
+                            nrm = unitOr({nrm.x, -std::max(std::fabs(nrm.y), 0.35f), nrm.z}, {0.0f, -1.0f, 0.0f});
+                        }
                         x += nrm * std::min(cc.r - dl, kMaxPush * invS);
                         contact_[i] |= 1u | 4u;
                         contactN_[i] += nrm;
@@ -1084,11 +1266,25 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     contactN_[i] += pl.n;
                 }
             }
+
+            for (std::uint32_t i : order_) {
+                const int par = parent_[i];
+                const V3 pp = par >= 0 ? pos_[par] : anchor_[i];
+                const V3 d = pos_[i] - pp;
+                const float L = len(d);
+                const float maxL = parentLen_[i] * 1.02f;
+                if (L > maxL && L > 1e-6f) {
+                    const V3 beforeCap = pos_[i];
+                    pos_[i] = pp + d * (maxL / L);
+                    if (contact_[i] & 32u) old_[i] += (pos_[i] - beforeCap);
+                }
+            }
         }
 
         const float fric = std::exp(-(1.5f + kClingFric * cling) * h);
         const float peel = 1.0f - std::exp(-kClingPeel * cling * h);
         const float gearFric = std::exp(-(2.0f + 3.0f * p.gearFriction) * h);
+        const float hipDamp = std::exp(-16.0f * h);
         for (std::uint32_t i : order_) {
             V3 v = (pos_[i] - old_[i]) * invH;
             const std::uint8_t cm = contact_[i];
@@ -1106,6 +1302,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                     }
                 }
                 v *= (cm & 2u) ? gearFric : fric;
+                if (cm & 32u) v *= hipDamp;
             }
             const float spd = len(v);
             if (spd > kMaxSpeed) v *= kMaxSpeed / spd;
@@ -1162,12 +1359,17 @@ void RigSim::pose(std::vector<M34>& out) const {
     const std::size_t n = rest_.size();
     out.assign(n, M34{});
     if (!init_) return;
-    auto shown = [&](std::size_t i) { return invMass_[i] > 0.0f ? pos_[i] + shownVel_[i] * accum_ : rest_[i]; };
+    const float alpha = std::clamp(accum_ / kStep, 0.0f, 1.0f);
+    const bool havePrev = prevStepPos_.size() == n;
+    auto shown = [&](std::size_t i) {
+        if (invMass_[i] <= 0.0f) return rest_[i];
+        return havePrev ? (prevStepPos_[i] + (pos_[i] - prevStepPos_[i]) * alpha) : pos_[i];
+    };
     const bool sheet = child_.size() == n && nbrL_.size() == n && nbrR_.size() == n;
     for (std::size_t i = 0; i < n; ++i) {
         if (invMass_[i] == 0.0f) continue;
 
-        if (steadyShoulders_ && shoulderMotion(rest_[i].z - clampZ_) == 0.0f) {
+        if (steadyShoulders_ && collarHoldMotion(rest_[i].z - clampZ_) <= 1e-4f) {
             const V3 d = pos_[i] - rest_[i];
             out[i].m[0][3] = d.x;
             out[i].m[1][3] = d.y;

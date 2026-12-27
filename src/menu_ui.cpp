@@ -1,0 +1,2349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Saruzoru
+#include "menu_ui.h"
+
+#include "preview_run.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <set>
+#include <optional>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+
+namespace dcp::menu::ui {
+namespace {
+struct ImVec2 { float x = 0, y = 0; };
+struct ImVec4 { float x = 0, y = 0, z = 0, w = 0; };
+struct ImGuiInputTextCallbackData;
+
+struct Api {
+    bool (*slider)(const char*, float*, float, float, const char*, int) = nullptr;
+    bool (*checkbox)(const char*, bool*) = nullptr;
+    bool (*button)(const char*, ImVec2) = nullptr;
+    void (*text)(const char*, const char*) = nullptr;
+    void (*separatorText)(const char*) = nullptr;
+    void (*sameLine)(float, float) = nullptr;
+
+    bool (*sliderInt)(const char*, int*, int, int, const char*, int) = nullptr;
+    bool (*radio)(const char*, bool) = nullptr;
+    bool (*input)(const char*, const char*, char*, std::size_t, int, int (*)(ImGuiInputTextCallbackData*), void*) = nullptr;
+    void (*textWrapped)(const char*, ...) = nullptr;
+    void (*tooltip)(const char*, ...) = nullptr;
+    bool (*hovered)(int) = nullptr;
+    void (*beginDisabled)(bool) = nullptr;
+    void (*endDisabled)() = nullptr;
+    bool (*header)(const char*, int) = nullptr;
+    void (*pushColor)(int, ImVec4) = nullptr;
+    void (*popColor)(int) = nullptr;
+    void (*nextWidth)(float) = nullptr;
+    void (*alignText)() = nullptr;
+    void (*spacing)() = nullptr;
+    void (*available)(ImVec2*) = nullptr;
+    void (*textSize)(ImVec2*, const char*, const char*, bool, float) = nullptr;
+    float (*frameHeight)() = nullptr;
+
+    bool wide = false;
+    bool (*begin)(const char*, bool*, int) = nullptr;
+    void (*end)() = nullptr;
+    void (*nextPos)(ImVec2, int, ImVec2) = nullptr;
+    void (*nextSize)(ImVec2, int) = nullptr;
+    void (*backAlpha)(float) = nullptr;
+    void (*fontScale)(float) = nullptr;
+    float (*fontSize)() = nullptr;
+    const void* (*viewport)() = nullptr;
+    bool (*beginChild)(const char*, ImVec2, int, int) = nullptr;
+    void (*endChild)() = nullptr;
+    void (*setScroll)(float) = nullptr;
+    float (*scroll)() = nullptr;
+    void* (*draw)() = nullptr;
+    void (*image)(void*, void*, ImVec2, ImVec2, ImVec2, ImVec2, unsigned) = nullptr;
+    void (*drawText)(void*, ImVec2, unsigned, const char*, const char*) = nullptr;
+    void (*fill)(void*, ImVec2, ImVec2, unsigned, float, int) = nullptr;
+    void (*outline)(void*, ImVec2, ImVec2, unsigned, float, int, float) = nullptr;
+    void (*triangle)(void*, ImVec2, ImVec2, ImVec2, unsigned) = nullptr;
+    void (*clip)(void*, ImVec2, ImVec2, bool) = nullptr;
+    void (*unclip)(void*) = nullptr;
+    bool (*area)(const char*, ImVec2, int) = nullptr;
+    bool (*active)() = nullptr;
+    bool (*anyActive)() = nullptr;
+    void (*dragDelta)(ImVec2*, int, float) = nullptr;
+    void (*dragReset)(int) = nullptr;
+    void (*openPopup)(const char*, int) = nullptr;
+    bool (*beginPopup)(const char*, int) = nullptr;
+    void (*endPopup)() = nullptr;
+    void (*closePopup)() = nullptr;
+    bool (*number)(const char*, float*, float, float, const char*, int) = nullptr;
+    bool (*doubleClick)(int) = nullptr;
+    bool (*selectable)(const char*, bool, int, ImVec2) = nullptr;
+    void (*dummy)(ImVec2) = nullptr;
+    void (*setPos)(ImVec2) = nullptr;
+    void (*pos)(ImVec2*) = nullptr;
+    int button_ = -1, buttonHot = -1, buttonDown = -1;
+} g;
+
+constexpr int kColText = 0;
+constexpr int kSliderClamp = 1 << 4;
+constexpr int kHoverDisabled = 1 << 10;
+
+constexpr ImVec4 kGood{0.52f, 0.88f, 0.50f, 1.0f}, kNote{0.96f, 0.80f, 0.42f, 1.0f}, kBad{1.0f, 0.50f, 0.44f, 1.0f},
+    kQuiet{0.74f, 0.74f, 0.74f, 1.0f};
+
+using Clock = std::chrono::steady_clock;
+constexpr auto kSaveDelay = std::chrono::milliseconds(700);
+constexpr auto kReadEvery = std::chrono::milliseconds(300);
+
+struct Drawer {
+    std::string mod;
+    std::vector<const Item*> rows;
+    int set = 0;
+};
+struct Listing {
+    char query[96]{};
+    std::vector<Drawer> drawers;
+    std::set<std::string> open{"*saved", "Part of your armour"};
+    unsigned rev = ~0u;
+    bool reveal = false;
+};
+using Pair = std::pair<std::string, std::string>;
+
+struct State {
+    Config edit;
+    Game game;
+    LiveStats stats;
+    Worn worn;
+    Lists lists;
+    std::unordered_map<std::string_view, const Item*> byKey;
+    std::unordered_map<std::string, std::string> seen;
+
+    bool changed = false;
+    bool unsaved = false, saveFailed = false, savedOnce = false;
+    Clock::time_point saveAt{}, lastTick{};
+    std::string fileNote;
+
+    std::optional<Config> undo;
+    int undoPage = -1;
+
+    bool readingWorn = false, readingLists = false, listsAsked = false;
+    Clock::time_point wornAsked{};
+    std::string listsNote, wearNote;
+    bool wearing = false;
+
+    std::map<Pair, Setup> drafts;
+    std::optional<Item> cape, armour;
+    bool picked = false;
+    std::vector<Item> builtIn;
+    Listing capes, armours;
+    unsigned rev = 0;
+    bool byType = false, down = false, onlySet = false;
+    Level scope = Level::Combo;
+    std::string note;
+    bool window = false, fitOpen = true, mark = false, run = false, editAll = false;
+    int tab = 0;
+    int setupTab = 0;
+    bool previewHasNeckHole = false;
+    float scale = 1.0f;
+    int held = -1;
+    char name[48]{};
+    char exportName[64]{};
+    bool dragging = false;
+    dc::preview::View view;
+    std::optional<float> turnTo;
+    bool wheelReady = false;
+    std::string shown;
+} s;
+std::mutex g_mx;
+
+bool g_hide = false;
+const char* g_needs = nullptr;
+
+bool Frozen() { return Clock::now() - s.lastTick > std::chrono::milliseconds(500); }
+
+void Save() {
+    s.unsaved = false;
+    s.saveFailed = !SaveConfig(s.edit);
+    s.savedOnce = !s.saveFailed;
+}
+
+void SaveIfDue() {
+    if (s.unsaved && Clock::now() >= s.saveAt) Save();
+}
+
+void Changed(bool saveAtOnce = false) {
+    s.changed = true;
+    s.unsaved = true;
+    s.saveAt = Clock::now() + (saveAtOnce ? Clock::duration::zero() : Clock::duration(kSaveDelay));
+    s.fileNote.clear();
+    s.undo.reset();
+    if (saveAtOnce) Save();
+}
+
+struct Now {
+    Setup set;
+    Level from = Level::All;
+    bool draft = false;
+    bool inheritedDraft = false;
+};
+bool Inactive(const std::string& cape, const std::string& armour) {
+    const auto* stored = FindCombo(s.edit, cape, armour);
+    return stored && !stored->enabled;
+}
+
+Now Saved(const std::string& cape, const std::string& armour) {
+    Now n;
+    n.set = RawSetupFor(s.edit, cape, armour, &n.from);
+    if (s.drafts.empty()) return n;
+    const auto inherit = [&](const Pair& key, Level from) {
+        const auto it = s.drafts.find(key);
+        if (it == s.drafts.end() || Inactive(key.first, key.second)) return;
+        n.set = it->second;
+        n.from = from;
+        n.inheritedDraft = true;
+    };
+    if (!cape.empty() && !armour.empty() && n.from != Level::Combo) inherit({cape, {}}, Level::Cape);
+    if (n.from == Level::All && (!cape.empty() || !armour.empty())) inherit({}, Level::All);
+    return n;
+}
+
+Now Look(const std::string& cape, const std::string& armour) {
+    Now n = Saved(cape, armour);
+    if (const auto it = s.drafts.find({cape, armour}); it != s.drafts.end()) {
+        if (Inactive(cape, armour)) return n;
+        n.set = it->second;
+        n.draft = true;
+    }
+    return n;
+}
+
+Config WithDrafts() {
+    auto c = s.edit;
+    for (const auto& [pair, set] : s.drafts)
+        if (!Inactive(pair.first, pair.second)) SetCombo(c, pair.first, pair.second, set);
+    return c;
+}
+
+void Draft(const std::string& cape, const std::string& armour, Setup set, bool atOnce = true) {
+    if (cape.empty() && (!s.editAll || !armour.empty())) return;
+    set.fit.clean();
+    if (set == Saved(cape, armour).set) s.drafts.erase({cape, armour});
+    else s.drafts[{cape, armour}] = set;
+    s.note.clear();
+    ++s.rev;
+    (atOnce ? s.changed : s.dragging) = true;
+}
+
+Pair KeysOf(Level level, const std::string& cape, const std::string& armour) {
+    return {level == Level::Combo || level == Level::Cape ? cape : "", level == Level::Combo || level == Level::Armour ? armour : ""};
+}
+
+constexpr const char* kLevels[4] = {"this combo", "this cape on any armour", "any cape on this armour", "all capes"};
+
+void Keep(const std::string& cape, const std::string& armour, Level level) {
+    const auto set = Look(cape, armour).set;
+    s.drafts.erase({cape, armour});
+    if ((level == Level::Cape || level == Level::Armour) && !cape.empty() && !armour.empty())
+        SetComboEnabled(s.edit, cape, armour, false);
+    const auto to = KeysOf(level, cape, armour);
+    s.drafts.erase(to);
+    SetCombo(s.edit, to.first, to.second, set);
+    Changed(true);
+    ++s.rev;
+    s.note = std::string("Saved for ") + kLevels[int(level)] + ".";
+    if (const auto now = Look(cape, armour); now.set != set)
+        s.note += std::string(" This combo still uses the setting for ") + kLevels[int(now.from)] + ".";
+}
+
+void Forget(const std::string& cape, const std::string& armour) {
+    const auto from = Inactive(cape, armour) ? (armour.empty() ? Level::Cape : Level::Combo) : Look(cape, armour).from;
+    if (from == Level::All) return;
+    const auto keys = KeysOf(from, cape, armour);
+    ClearCombo(s.edit, keys.first, keys.second);
+    s.drafts.erase({cape, armour});
+    Changed(true);
+    ++s.rev;
+    s.note = std::string("Removed the setting for ") + kLevels[int(from)] + ". Now uses the setting for " + kLevels[int(Look(cape, armour).from)] + ".";
+}
+
+std::string Lower(std::string_view text) {
+    std::string out(text);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+    return out;
+}
+
+void Text(const std::string& t) { g.text(t.c_str(), nullptr); }
+
+void Wrapped(const std::string& t) {
+    if (g.textWrapped) g.textWrapped("%s", t.c_str());
+    else Text(t);
+}
+
+void Colored(const ImVec4& color, const std::string& t) {
+    const bool on = g.pushColor && g.popColor;
+    if (on) g.pushColor(kColText, color);
+    Wrapped(t);
+    if (on) g.popColor(1);
+}
+void Quiet(const std::string& t) { Colored(kQuiet, t); }
+
+void Gap() {
+    if (g.spacing) g.spacing();
+}
+
+void Title(const std::string& t) {
+    Gap();
+    g.separatorText(t.c_str());
+}
+
+float Width() {
+    ImVec2 v{700.0f, 0.0f};
+    if (g.available) g.available(&v);
+    return v.x;
+}
+
+float WidthOf(const std::string& t) {
+    ImVec2 v{float(t.size()) * 14.0f, 0.0f};
+    if (g.textSize) g.textSize(&v, t.c_str(), nullptr, true, -1.0f);
+    return v.x;
+}
+
+float RowHeight() { return g.frameHeight ? g.frameHeight() : 42.0f; }
+
+std::string Folded(std::string_view text) {
+    constexpr std::size_t kLine = 58;
+    std::string out;
+    std::size_t used = 0;
+    while (!text.empty()) {
+        const auto end = std::min(text.find(' '), text.size());
+        if (used && used + 1 + end > kLine) { out += '\n'; used = 0; }
+        else if (used) { out += ' '; ++used; }
+        out += text.substr(0, end);
+        used += end;
+        text.remove_prefix(std::min(end + 1, text.size()));
+    }
+    return out;
+}
+
+void Tip(std::string_view text) {
+    if (!g.hovered || !g.tooltip || !g.hovered(kHoverDisabled)) return;
+    auto t = Folded(text);
+    if (g_needs) t += (t.empty() ? "" : "\n\n") + Folded(g_needs);
+    if (!t.empty()) g.tooltip("%s", t.c_str());
+}
+
+class Only {
+public:
+    Only(bool on, const char* needs) : hide_(g_hide), needs_(g_needs), off_(!on) {
+        if (!off_) return;
+        if (!g_needs) g_needs = needs;
+        if (g.beginDisabled && g.endDisabled) g.beginDisabled(true);
+        else g_hide = true;
+    }
+    ~Only() {
+        if (off_ && g.beginDisabled && g.endDisabled) g.endDisabled();
+        g_hide = hide_;
+        g_needs = needs_;
+    }
+    Only(const Only&) = delete;
+    Only& operator=(const Only&) = delete;
+
+private:
+    bool hide_;
+    const char* needs_;
+    bool off_;
+};
+
+bool Button(const std::string& label, std::string_view tip = {}) {
+    if (g_hide) return false;
+    const bool hit = g.button(label.c_str(), ImVec2{});
+    if (!tip.empty()) Tip(tip);
+    return hit;
+}
+
+void Next() { g.sameLine(0.0f, -1.0f); }
+
+bool Check(const char* label, bool& value, std::string_view tip) {
+    if (g_hide) return false;
+    const bool hit = g.checkbox(label, &value);
+    Tip(tip);
+    if (hit) Changed();
+    return hit;
+}
+
+void Label(const char* label, std::string_view tip) {
+    const float width = Width(), column = width * 0.44f;
+    if (g.alignText) g.alignText();
+    Text(label);
+    Tip(tip);
+    if (WidthOf(label) + 12.0f < column) g.sameLine(column, -1.0f);
+    if (g.nextWidth) g.nextWidth(-FLT_MIN);
+}
+
+void Slide(const char* label, float& value, float lo, float hi, const char* format, std::string_view tip, float scale = 1.0f) {
+    if (g_hide) return;
+    Label(label, tip);
+    float shown = value * scale;
+    if (g.slider((std::string("##") + label).c_str(), &shown, lo * scale, hi * scale, format, kSliderClamp)) {
+        if (std::isfinite(shown)) {
+            value = std::clamp(shown / scale, lo, hi);
+            Changed();
+        }
+    }
+    Tip(tip);
+}
+void Percent(const char* label, float& value, float lo, float hi, std::string_view tip) {
+    Slide(label, value, lo, hi, "%.0f%%", tip, 100.0f);
+}
+constexpr float kCm = 1.42875f;
+void Gauge(const char* label, float& value, float lo, float hi, std::string_view tip) {
+    Slide(label, value, lo, hi, "%.1f cm", tip, kCm);
+}
+
+void Count(const char* label, int& value, int lo, int hi, std::string_view tip) {
+    if (g_hide) return;
+    if (!g.sliderInt) {
+        float v = float(value);
+        Label(label, tip);
+        if (g.slider((std::string("##") + label).c_str(), &v, float(lo), float(hi), "%.0f", kSliderClamp)) {
+            value = std::clamp(int(std::lround(v)), lo, hi);
+            Changed();
+        }
+        return;
+    }
+    Label(label, tip);
+    if (g.sliderInt((std::string("##") + label).c_str(), &value, lo, hi, "%d", kSliderClamp)) {
+        value = std::clamp(value, lo, hi);
+        Changed();
+    }
+    Tip(tip);
+}
+
+bool Radio(const std::string& label, bool on) {
+    if (g.radio) return g.radio(label.c_str(), on);
+    return g.button(((on ? "[x] " : "[ ] ") + label).c_str(), ImVec2{});
+}
+
+struct Option {
+    std::string label, tip;
+};
+
+bool Choose(const std::string& id, const std::vector<Option>& options, int& current) {
+    if (g_hide) return false;
+    float all = 0.0f;
+    for (const auto& o : options) all += WidthOf(o.label) + RowHeight() + 30.0f;
+    const bool line = g.available && g.textSize && all < Width();
+    bool hit = false;
+    for (int i = 0; i < int(options.size()); ++i) {
+        if (i && line) g.sameLine(0.0f, 24.0f);
+        if (Radio(std::format("{}##{}{}", options[i].label, id, i), current == i) && current != i) {
+            current = i;
+            hit = true;
+        }
+        Tip(options[i].tip);
+    }
+    return hit;
+}
+
+constexpr const char* kModeShort[3] = {"Move and fit", "Move only", "Off"};
+constexpr const char* kModeTips[3] = {"Experimental. Fits the cape to armour and enables manual adjustments.",
+                                      "Default. The cape moves in its original shape. Choose Move and fit to adjust the collar and shoulders.",
+                                      "The cape uses its own physics. Fitting and hiding are inactive."};
+constexpr const char* kHideNames[3] = {"Nothing", "Spikes only", "Everything"};
+constexpr const char* kHideTips[3] = {"All of the armour is drawn.", "Cuts off tips and small parts where they come through the cape.",
+                                      "Cuts the armour off where it comes through the cape. The rest of each piece stays."};
+
+constexpr const char* kHideCapeNames[2] = {"Off", "To collar"};
+constexpr const char* kHideCapeTips[2] = {"No bottom-up cut. Tuck under still hides shoulder patches.",
+                                         "Follow the cape up from the hem. Hide it from the first armour crossing to the collar."};
+constexpr const char* kHideCollar = "Hide collar clipping";
+constexpr const char* kHideCollarTip = "Hides collar cloth where it passes through armour. Set Collar start in Manual fit.";
+constexpr const char* kNeedsShape = "Needs \"Follow the shape of the armour\".";
+constexpr const char* kSubdivNames[4] = {"Off", "1x", "2x", "3x"};
+constexpr const char* kSubdivTips[4] = {
+    "Original mesh geometry.",
+    "Subdivide once (4x triangles) for smoother bends and fit.",
+    "Subdivide twice (16x triangles). Auto-capped on dense meshes.",
+    "Subdivide three times (64x triangles) on very coarse capes. Auto-capped on dense meshes.",
+};
+constexpr const char* kShoulderNames[2] = {"Over shoulder pads", "Tuck under"};
+constexpr const char* kShoulderTips[2] = {"Fits the cape over the shoulder pads.",
+                                         "Tucks the cape under the pads and hides patches poking through them."};
+
+void ExperimentalNotice() {
+    Colored(kNote, "All features except dynamic cloth physics are experimental.");
+}
+
+bool Tucked(const Setup& set) { return set.mode == CapeMode::Full && set.tuckUnder; }
+
+std::string NameOf(const std::string& key) {
+    if (const auto it = s.byKey.find(key); it != s.byKey.end()) return it->second->name;
+    if (const auto it = s.seen.find(key); it != s.seen.end()) return it->second;
+    if (const auto it = s.lists.names.find(key); it != s.lists.names.end()) return it->second;
+    const auto id = key.substr(0, key.find('|'));
+    return s.byKey.empty() ? "Item " + id : "Item " + id + " (not installed)";
+}
+
+std::string CapeName(const WornCape& c) { return c.builtIn ? "Cape of " + c.item.name : c.item.name; }
+
+std::string PlainReason(const std::string& why) {
+    const auto has = [&](std::string_view w) { return why.find(w) != std::string::npos; };
+    if (has("too dense")) return "its mesh has too many points";
+    if (has("height too small")) return "it is too short";
+    if (has("too small") || has("no valid triangles") || has("is empty")) return "its mesh is empty or too small";
+    if (has("pinned")) return "all of it is fixed to the body";
+    if (has("Spine2")) return "this body has no spine bone to hang it on";
+    if (has("readback")) return "its mesh could not be read from the graphics card";
+    return why.empty() ? "not known" : why;
+}
+
+const char* const kOnClose = "Takes effect when you close this menu.";
+
+}
+
+Status StatusOf(const WornCape& cape, const Worn& worn, const Config& cfg, const LiveStats& live, bool frozen) {
+    const auto name = CapeName(cape);
+    if (!cape.excludedBy.empty())
+        return {Tone::Note, name + ": off", std::format("Its name holds \"{}\", which is on the list of names that are off. "
+                                                         "Remove it on the Advanced page.", cape.excludedBy)};
+    const auto armourKey = worn.hasArmour ? worn.armour.key : std::string{};
+    Level from = Level::All;
+    const auto& setup = SetupFor(cfg, cape.item.key, armourKey, &from);
+    const auto mode = setup.mode;
+    const std::string why = from == Level::Combo    ? "for this cape on " + worn.armour.name
+                            : from == Level::Cape   ? "for this cape"
+                            : from == Level::Armour ? "for any cape on " + worn.armour.name
+                                                    : "for all capes";
+
+    const LiveCape* now = nullptr;
+    for (const auto& c : live.playerCapes)
+        if (c.item == cape.item.id && c.builtIn == cape.builtIn) now = &c;
+    const auto later = [&](std::string text, bool pending) {
+        if (!frozen || !pending) return text;
+        return text.empty() ? std::string(kOnClose) : text + " " + kOnClose;
+    };
+
+    if (mode == CapeMode::Off)
+        return {Tone::Note, name + ": off",
+                later(std::format("You switched the mod off {}. The cape's own physics are used.", why), now != nullptr)};
+    if (!cape.usable) return {Tone::Bad, name + ": not moving", "The mod found no cloth on it that it can move."};
+    const auto left = [&](const char* what) {
+        return Status{Tone::Note, name + ": off", later(std::format("{} are left alone. Change it on the Advanced page.", what),
+                                                       now != nullptr)};
+    };
+    if (cape.builtIn && !cfg.builtInCapes) return left("Capes that are part of an armour");
+    if (cape.ownPhysics && !cfg.takeOverSMP) return left("Capes with their own physics (SMP)");
+    if (!cape.ownPhysics && !cfg.takeOverStatic) return left("Capes without physics of their own");
+
+    if (now && now->state == CapeState::Failed)
+        return {Tone::Bad, name + ": could not be used", std::format("Reason: {}. The cape is left as it is. "
+                                                                    "DynamicCloaks.log has the details.", PlainReason(now->reason))};
+    if (now && now->mode == mode && now->state == CapeState::Still)
+        return {Tone::Good, name + ": still, under your other cape", "The outer cape moves over it."};
+    if (now && now->mode == mode && now->state == CapeState::Moving) {
+        if (mode == CapeMode::NoFit) return {Tone::Good, name + ": moving", std::format("Move only is set {}.", why)};
+        if (!setup.bodyShell)
+            return {Tone::Good, name + ": moving", "Fitting to armour is switched off in Fitting & clipping."};
+        if (worn.hasArmour && setup.tuckUnder) return {Tone::Good, name + ": moving and fitted", "Tucked under the shoulder pads."};
+        return {Tone::Good, name + ": moving and fitted", worn.hasArmour ? "Fitted over " + worn.armour.name + "." : ""};
+    }
+    const std::string goal = mode == CapeMode::Full ? "It will move and be fitted" : "It will move without fitting";
+    if (frozen) return {Tone::Note, name + ": waiting", goal + " when you close this menu."};
+    return {Tone::Note, name + ": getting ready", goal + " in a moment."};
+}
+
+namespace {
+void Show(const Status& st) {
+    const ImVec4 white{1, 1, 1, 1};
+    Colored(st.tone == Tone::Good ? kGood : st.tone == Tone::Note ? kNote : st.tone == Tone::Bad ? kBad : white, st.line);
+    if (!st.detail.empty()) Wrapped(st.detail);
+}
+
+void AskWorn() {
+    const auto now = Clock::now();
+    if (s.readingWorn && now - s.wornAsked < std::chrono::seconds(5)) return;
+    if (now - s.wornAsked < kReadEvery) return;
+    s.wornAsked = now;
+    s.readingWorn = s.game.readWorn && s.game.readWorn();
+}
+
+void AskLists() {
+    s.listsAsked = true;
+    s.readingLists = s.game.readLists && s.game.readLists();
+    s.listsNote = s.readingLists ? "Reading the installed items..." : "The game is not ready. Try again in a moment.";
+}
+
+void SaveNote() {
+    if (s.saveFailed) {
+        Colored(kBad, "DynamicCloaks.ini could not be written. Your changes last until you quit the game.");
+        if (Button("Try again##save")) Save();
+    } else {
+        Quiet(s.unsaved ? "Saving..." : s.savedOnce ? "Saved." : "Changes are saved automatically.");
+    }
+}
+
+constexpr const char* kNeedsOn = "Dynamic Cloaks is switched off.";
+
+constexpr const char* kOffTip = "Off: every cape goes back to its own physics, for you and for NPCs.";
+
+void Begin() {
+    SaveIfDue();
+    ExperimentalNotice();
+    if (!s.edit.enabled) Check("Dynamic Cloaks on", s.edit.enabled, kOffTip);
+    SaveNote();
+}
+
+void ResetRow(int page, void (*reset)(Config&, const Config&)) {
+    Gap();
+    if (Button(std::format("Reset this page##{}", page), "Sets everything on this page back to the default.")) {
+        auto before = s.edit;
+        reset(s.edit, Config{});
+        Changed();
+        s.undo = std::move(before);
+        s.undoPage = page;
+    }
+    if (s.undo && s.undoPage == page) {
+        Next();
+        if (Button("Undo", "Brings back the settings from before the reset.")) {
+            const auto before = *s.undo;
+            s.edit = before;
+            Changed();
+        }
+    }
+}
+
+constexpr unsigned Rgb(unsigned r, unsigned g_, unsigned b, unsigned a = 255) { return r | g_ << 8 | b << 16 | a << 24; }
+constexpr unsigned kWhite = Rgb(255, 255, 255), kDim = Rgb(148, 155, 158), kFaint = Rgb(118, 125, 128), kGreen = Rgb(143, 201, 138),
+                   kAmber = Rgb(233, 180, 76), kLine = Rgb(93, 97, 99), kStripe = Rgb(20, 24, 26), kHot = Rgb(38, 44, 48),
+                   kPicked = Rgb(54, 61, 65), kDrawer = Rgb(31, 37, 40), kDrawerHot = Rgb(44, 51, 55);
+constexpr float kCmPerUnit = 1.42875f;
+
+ImVec2 operator+(ImVec2 a, ImVec2 b) { return {a.x + b.x, a.y + b.y}; }
+
+float Em() { return g.fontSize(); }
+
+void Write(ImVec2 at, float width, float height, unsigned color, const std::string& text) {
+    if (width <= 4.0f || text.empty()) return;
+    auto* dl = g.draw();
+    g.clip(dl, at, at + ImVec2{width, height}, true);
+    g.drawText(dl, {at.x, at.y + (height - Em()) * 0.5f}, color, text.c_str(), nullptr);
+    g.unclip(dl);
+}
+
+void Arrow(ImVec2 mid, float size, bool down, unsigned color) {
+    auto* dl = g.draw();
+    if (down) g.triangle(dl, {mid.x - size, mid.y - size * .6f}, {mid.x + size, mid.y - size * .6f}, {mid.x, mid.y + size * .7f}, color);
+    else g.triangle(dl, {mid.x - size * .6f, mid.y - size}, {mid.x - size * .6f, mid.y + size}, {mid.x + size * .7f, mid.y}, color);
+}
+
+bool Lit(const std::string& label, bool on, std::string_view tip = {}) {
+    if (on) {
+        g.pushColor(kColText, {0.05f, 0.06f, 0.07f, 1});
+        g.pushColor(g.button_, {1, 1, 1, 1});
+        g.pushColor(g.buttonHot, {0.86f, 0.87f, 0.88f, 1});
+        g.pushColor(g.buttonDown, {0.8f, 0.8f, 0.8f, 1});
+    }
+    const bool hit = g.button(label.c_str(), ImVec2{});
+    if (on) g.popColor(4);
+    if (!tip.empty()) Tip(tip);
+    return hit;
+}
+
+bool ListButton(const std::string& label, const std::string& id) {
+    ImVec2 at;
+    g.pos(&at);
+    const bool hit = g.button((label + "      ##" + id).c_str(), ImVec2{});
+    const float h = RowHeight();
+    Arrow({at.x + WidthOf(label) + h * .75f, at.y + h * .5f}, h * .16f, true, kWhite);
+    return hit;
+}
+
+bool Popup(const char* id) {
+    g.backAlpha(0.97f);
+    if (!g.beginPopup(id, 0)) return false;
+    g.fontScale(s.scale);
+    return true;
+}
+
+template <std::size_t N>
+bool Segments(const std::string& id, const char* const (&names)[N], const char* const (&tips)[N], int& current) {
+    bool hit = false;
+    for (int i = 0; i < int(N); ++i) {
+        if (i) g.sameLine(0.0f, 1.0f);
+        if (Lit(std::format("{}##{}{}", names[i], id, i), current == i, tips[i]) && current != i) {
+            current = i;
+            hit = true;
+        }
+    }
+    return hit;
+}
+
+void StateOf(const Now& n) {
+    if (n.draft) Colored({0.91f, 0.71f, 0.30f, 1}, "Changed, not saved");
+    else if (n.inheritedDraft) Quiet(std::string("Using unsaved settings for ") + kLevels[int(n.from)]);
+    else if (n.from == Level::Combo) Colored({0.56f, 0.79f, 0.54f, 1}, "Saved for this combo");
+    else Quiet(std::string("Uses the setting for ") + kLevels[int(n.from)]);
+}
+
+void OverrideToggle(const std::string& cape, const std::string& armour, const std::string& id) {
+    const auto* saved = FindCombo(s.edit, cape, armour);
+    const bool draft = s.drafts.contains({cape, armour});
+    bool on = saved ? saved->enabled : draft;
+    const char* label = armour.empty() ? "Override for this cape" : "Override this combo";
+    if (g.checkbox((std::string(label) + "##" + id).c_str(), &on)) {
+        if (!saved) SetCombo(s.edit, cape, armour, Saved(cape, armour).set);
+        SetComboEnabled(s.edit, cape, armour, on);
+        Changed(true);
+        ++s.rev;
+        s.note.clear();
+        s.wearNote.clear();
+    }
+    Tip("Switch off to use inherited settings. Switch on to restore this override. The switch saves immediately.");
+}
+
+constexpr const char* kMadeInPlay =
+    "This item was made during play, so a setting for it cannot be saved. The setting for all capes applies.";
+
+std::string KeyOf(const std::optional<Item>& item) { return item ? item->key : std::string{}; }
+
+Item BareSkin() {
+    Item none;
+    none.name = "No armour";
+    return none;
+}
+
+bool RowOf(const Item& row, const Item& item) {
+    return row.id == item.id || (item.unlisted && !row.variant && !item.key.empty() && row.key == item.key);
+}
+
+Level Narrowest(const std::string& armour) { return armour.empty() ? Level::Cape : Level::Combo; }
+
+void PickCape(const Item& item) {
+    s.editAll = false;
+    s.cape = item;
+    if (item.builtIn && s.worn.hasArmour && s.worn.armour.id == item.id) s.armour = s.worn.armour;
+    s.picked = true;
+    s.note.clear();
+    s.wearNote.clear();
+    s.scope = Narrowest(KeyOf(s.armour));
+}
+
+std::optional<Item> PreviewCapeItem() {
+    if (s.cape) return s.cape;
+    const WornCape* best = nullptr;
+    for (const auto& c : s.worn.capes) {
+        if (!best || (best->builtIn && !c.builtIn)) best = &c;
+    }
+    if (best) {
+        Item item = best->item;
+        item.builtIn = best->builtIn;
+        item.name = CapeName(*best);
+        return item;
+    }
+    if (!s.lists.capes.empty()) return s.lists.capes.front();
+    return std::nullopt;
+}
+void PickArmour(const Item& item) {
+    s.armour = item;
+    if (s.cape && s.cape->builtIn && !RowOf(item, *s.cape)) s.cape.reset();
+    s.picked = true;
+    s.note.clear();
+    s.wearNote.clear();
+    s.scope = Narrowest(item.key);
+}
+void PickWorn() {
+    const auto& w = s.worn;
+    if (!w.inGame) return;
+    const auto which = [](const std::optional<Item>& item) { return item ? std::pair{item->id, item->builtIn} : std::pair{~0u, false}; };
+    const auto cape = which(s.cape), armour = which(s.armour);
+    s.cape.reset();
+    for (const auto& c : w.capes) {
+        if (s.cape && !(s.cape->builtIn && !c.builtIn)) continue;
+        s.cape = c.item;
+        s.cape->builtIn = c.builtIn;
+        s.cape->name = CapeName(c);
+    }
+    s.armour = w.hasArmour ? w.armour : BareSkin();
+    if (s.edit.forceGlobal) s.editAll = true;
+    if (s.editAll && !s.cape) s.cape = PreviewCapeItem();
+    const bool capeChanged = which(s.cape) != cape;
+    const bool armourChanged = which(s.armour) != armour;
+    if (!capeChanged && !armourChanged) return;
+    s.scope = Narrowest(KeyOf(s.armour));
+    if (capeChanged) s.capes.reveal = s.cape.has_value();
+    if (armourChanged) s.armours.reveal = true;
+}
+
+void Fill(Listing& l, bool armour) {
+    if (l.rev == s.rev) return;
+    l.rev = s.rev;
+    std::vector<std::string> words;
+    const auto query = Lower(l.query);
+    for (std::size_t at = 0; at < query.size();) {
+        const auto end = std::min(query.find(' ', at), query.size());
+        if (end > at) words.push_back(query.substr(at, end - at));
+        at = end + 1;
+    }
+    std::unordered_set<std::string_view> set;
+    const auto note = [&](const Pair& p) {
+        const auto& key = armour ? p.second : p.first;
+        if (!key.empty()) set.insert(key);
+    };
+    std::vector<Pair> pairs;
+    for (const auto& c : s.edit.combos) pairs.emplace_back(c.cape, c.armour);
+    for (const auto& [p, _] : s.drafts) pairs.push_back(p);
+    for (const auto& p : pairs) note(p);
+
+    std::map<std::string, Drawer> mods;
+    l.drawers.clear();
+    const auto add = [&](Drawer& d, const Item& item) {
+        const bool own = set.contains(item.key);
+        if (s.onlySet && !armour && !own) return;
+        if (!std::all_of(words.begin(), words.end(), [&](const auto& w) { return item.search.find(w) != std::string::npos; })) return;
+        d.rows.push_back(&item);
+        d.set += own;
+    };
+    if (armour) {
+        static const Item none = BareSkin();
+        if (words.empty()) l.drawers.push_back({"", {&none}, 0});
+    } else {
+        Drawer own{"Part of your armour", {}, 0};
+        for (const auto& item : s.builtIn) add(own, item);
+        if (!own.rows.empty()) l.drawers.push_back(std::move(own));
+    }
+    for (const auto& item : armour ? s.lists.armours : s.lists.capes) add(mods[item.mod], item);
+    const auto finish = [&](Drawer& d) {
+        if (d.rows.empty()) return;
+        std::stable_sort(d.rows.begin(), d.rows.end(), [](const Item* a, const Item* b) {
+            const auto& x = s.byType ? a->type : a->name;
+            const auto& y = s.byType ? b->type : b->name;
+            return s.down ? y < x : x < y;
+        });
+        l.drawers.push_back(std::move(d));
+    };
+    for (auto& [mod, d] : mods) if (mod != "Skyrim") { d.mod = mod; finish(d); }
+    if (const auto it = mods.find("Skyrim"); it != mods.end()) { it->second.mod = "Skyrim"; finish(it->second); }
+}
+
+std::string ComboName(const Combo& c) {
+    if (!c.cape.empty() && c.cape == c.armour) return "Cape of " + NameOf(c.armour);
+    return (c.cape.empty() ? "Any cape" : NameOf(c.cape)) + " on " + (c.armour.empty() ? "any armour" : NameOf(c.armour));
+}
+
+void DrawList(bool armour, ImVec2 size) {
+    auto& l = armour ? s.armours : s.capes;
+    const std::string id = armour ? "armours" : "capes";
+    if (!s.listsAsked) AskLists();
+    if (!g.beginChild(("list" + id).c_str(), size, 1, 8 | 16)) { g.endChild(); return; }
+
+    const float pad = Em() * .3f, rh = std::floor(Em() * 1.42f);
+    const float filter = armour ? 0.0f : WidthOf("Only set") + RowHeight();
+    g.nextWidth(std::max(60.0f, Width() - filter));
+    if (g.input(("##search" + id).c_str(), armour ? "Search armour" : "Search name, type or mod", l.query, sizeof(l.query), 0, nullptr, nullptr)) ++s.rev;
+    if (!armour) {
+        Next();
+        if (Lit("Only set##filter", s.onlySet, "Only capes with a setting of their own.")) { s.onlySet = !s.onlySet; ++s.rev; }
+    }
+    Fill(l, armour);
+
+    const float w = Width(), type = Em() * 5.5f, mode = Em() * 5.1f, hide = Em() * 4.5f, fit = Em() * 2.9f, bar = Em() * .7f;
+    const float name = std::max(Em() * 4.0f, w - bar - pad - type - (armour ? 0.0f : mode + hide + fit));
+    ImVec2 at;
+    g.pos(&at);
+    const auto head = [&](const char* label, float x, float width, int sort) {
+        const ImVec2 p{at.x + x, at.y};
+        unsigned color = kDim;
+        if (sort >= 0) {
+            g.setPos(p);
+            if (g.area((std::string("##sort") + label + id).c_str(), {width, rh}, 0)) {
+                if (s.byType == bool(sort)) s.down = !s.down;
+                else { s.byType = bool(sort); s.down = false; }
+                ++s.rev;
+            }
+            if (g.hovered(0)) color = kWhite;
+        }
+        Write(p, width - 4, rh, color, label);
+        if (sort >= 0 && s.byType == bool(sort)) Arrow({p.x + WidthOf(label) + Em() * .55f, p.y + rh * .5f}, Em() * .18f, !s.down, color);
+    };
+    head("Name", pad + Em() * .8f, name - Em() * .8f, 0);
+    head("Type", pad + name, type, 1);
+    if (!armour) {
+        head("Physics", pad + name + type, mode, -1);
+        head("Hides", pad + name + type + mode, hide, -1);
+        head("Fitting", pad + name + type + mode + hide, fit, -1);
+    }
+    g.setPos({at.x, at.y + rh + 2});
+
+    ImVec2 room;
+    g.available(&room);
+    if (g.beginChild(("rows" + id).c_str(), room, 0, 0)) {
+        g.fontScale(s.scale);
+        auto* dl = g.draw();
+        const float top = g.scroll(), wide = Width();
+        ImVec2 origin;
+        g.pos(&origin);
+        const float view = origin.y + top;
+        const bool search = l.query[0] != 0;
+        const Item* pick = nullptr;
+        const Combo* load = nullptr;
+        const auto visible = [&](float y) { return y + rh > top && y < top + room.y; };
+        const auto& selected = armour ? s.armour : s.cape;
+
+        const auto header = [&](const std::string& mod, std::size_t count, int set, float y, bool open, bool input, bool draw) {
+            const ImVec2 p{origin.x, origin.y + y};
+            if (input) {
+                g.setPos(p);
+                if (g.area(("##drawer" + id + mod).c_str(), {wide, rh}, 0)) { if (open) l.open.erase(mod); else l.open.insert(mod); }
+            }
+            if (!draw) return;
+            g.fill(dl, p, p + ImVec2{wide, rh}, input && g.hovered(0) ? kDrawerHot : kDrawer, 0, 0);
+            Arrow({p.x + Em() * .6f, p.y + rh * .5f}, Em() * .2f, open, kWhite);
+            const float x = Em() * 1.15f, tw = std::min(WidthOf(mod), wide * .7f);
+            Write({p.x + x, p.y}, tw + 2, rh, kWhite, mod);
+            Write({p.x + x + tw + Em() * .5f, p.y}, Em() * 4, rh, kDim, std::to_string(count));
+            if (set) { const auto t = std::format("{} set", set); Write({p.x + wide - WidthOf(t) - Em() * .6f, p.y}, wide, rh, kGreen, t); }
+        };
+        const auto back = [&](float y, int n, bool on, const std::string& rowId) {
+            const ImVec2 p{origin.x, origin.y + y};
+            g.setPos(p);
+            const bool hit = g.area(rowId.c_str(), {wide, rh}, 0);
+            const bool hot = g.hovered(0);
+            if (on || hot || n % 2) g.fill(dl, p, p + ImVec2{wide, rh}, on ? kPicked : hot ? kHot : kStripe, 0, 0);
+            if (on) g.fill(dl, p, p + ImVec2{Em() * .1f, rh}, kWhite, 0, 0);
+            return hit;
+        };
+        const auto cells = [&](float y, const Now& n, bool own) {
+            const unsigned color = own ? kWhite : kFaint;
+            float x = origin.x + pad + name + type;
+            if (own) g.fill(dl, {x - Em() * .42f, origin.y + y + rh * .42f}, {x - Em() * .22f, origin.y + y + rh * .42f + Em() * .2f}, n.draft ? kAmber : kGreen, Em(), 0);
+            Write({x, origin.y + y}, mode - 4, rh, color, kModeShort[int(n.set.mode)]);
+            x += mode;
+            constexpr const char* hidden[3][3] = {{"-", "Spikes", "Everything"}, {"Cape", "Cape+tips", "Both"}, {"Collar", "Collar+tips", "Both"}};
+            const bool active = n.set.mode != CapeMode::Off;
+            const int cut = n.set.hideCape || Tucked(n.set) ? 1 : n.set.hideCollar && n.set.bodyShell ? 2 : 0;
+            Write({x, origin.y + y}, hide - 4, rh, color, active ? hidden[cut][int(n.set.hide)] : "-");
+            const char* shape = n.set.mode != CapeMode::Full ? "-" : n.set.tuckUnder ? "Under" : n.set.fit.any() ? "Own" : "Over";
+            Write({x + hide, origin.y + y}, fit - 4, rh, color, shape);
+        };
+
+        struct Head { const Drawer* d; float y; bool open; } pinned{nullptr, 0, false};
+        const auto isOpen = [&](const std::string& mod) { return search || l.open.contains(mod); };
+        const bool showGlobal = !armour && !search;
+        const bool saved = !armour && !search;
+        const auto& combos = s.edit.combos;
+        const float globalH = showGlobal ? rh : 0.0f;
+        const float start = globalH + (saved ? rh * (1 + (isOpen("*saved") ? std::max<float>(1, float(combos.size())) : 0)) : 0);
+        float y = start;
+        for (const auto& d : l.drawers) {
+            const bool open = d.mod.empty() || isOpen(d.mod);
+            if (!d.mod.empty() && open && y < top && y + rh * float(d.rows.size()) > top) pinned = {&d, y, open};
+            if (l.reveal && selected)
+                for (std::size_t i = 0; i < d.rows.size(); ++i)
+                    if (RowOf(*d.rows[i], *selected) && d.rows[i]->builtIn == selected->builtIn) {
+                        if (!d.mod.empty()) l.open.insert(d.mod);
+                        const float to = y + rh * float(i + 1);
+                        if (to < top + rh || to > top + room.y - rh) g.setScroll(std::max(0.0f, to - room.y * .4f));
+                        l.reveal = open ? false : l.reveal;
+                    }
+            y += (d.mod.empty() ? 0 : rh) + (open ? rh * float(d.rows.size()) : 0);
+        }
+        const float bottom = y;
+        if (pinned.d) header(pinned.d->mod, pinned.d->rows.size(), pinned.d->set, top, true, true, false);
+
+        y = 0;
+        if (showGlobal) {
+            if (visible(y)) {
+                if (back(y, 0, s.editAll, "##globalrow")) {
+                    s.editAll = true;
+                    if (!s.cape) {
+                        if (auto pc = PreviewCapeItem()) {
+                            s.cape = pc;
+                            if (!s.armour) s.armour = s.worn.hasArmour ? s.worn.armour : BareSkin();
+                        }
+                    }
+                    s.note.clear();
+                    s.wearNote.clear();
+                }
+                Tip("Edit Global settings applied to all capes without overrides (or all capes when Force global is on).");
+                Write({origin.x + Em() * .8f, origin.y + y}, pad + name + type - Em() * 1.4f, rh, s.edit.forceGlobal ? kAmber : kWhite,
+                      s.edit.forceGlobal ? "GLOBAL (forced)" : "GLOBAL");
+                cells(y, Look("", ""), s.editAll || Look("", "").draft);
+            }
+            y += rh;
+        }
+        if (saved) {
+            const bool open = isOpen("*saved");
+            if (visible(y)) {
+                const ImVec2 p{origin.x, origin.y + y};
+                g.setPos(p);
+                if (g.area("##drawer*saved", {wide, rh}, 0)) { if (open) l.open.erase("*saved"); else l.open.insert("*saved"); }
+                g.fill(dl, p, p + ImVec2{wide, rh}, g.hovered(0) ? kDrawerHot : kDrawer, 0, 0);
+                Arrow({p.x + Em() * .6f, p.y + rh * .5f}, Em() * .2f, open, kWhite);
+                Write({p.x + Em() * 1.15f, p.y}, wide, rh, kWhite, "Saved");
+                Write({p.x + Em() * 1.65f + WidthOf("Saved"), p.y}, Em() * 4, rh, kDim, std::to_string(combos.size()));
+            }
+            y += rh;
+            if (open && combos.empty()) { Write({origin.x + Em() * 1.15f, origin.y + y}, wide, rh, kDim, "Nothing saved yet."); y += rh; }
+            if (open) for (std::size_t i = 0; i < combos.size(); ++i, y += rh) {
+                if (!visible(y)) continue;
+                const auto& c = combos[i];
+                const bool on = !s.editAll && (c.cape.empty() || c.cape == KeyOf(s.cape)) && (c.armour.empty() || c.armour == KeyOf(s.armour)) &&
+                                KeysOf(Look(KeyOf(s.cape), KeyOf(s.armour)).from, KeyOf(s.cape), KeyOf(s.armour)) == Pair{c.cape, c.armour};
+                if (back(y, int(i), on, "##saved" + c.cape + "+" + c.armour)) load = &c;
+                const auto nameOfSetting = c.enabled ? ComboName(c) : "[Inactive] " + ComboName(c);
+                Tip(nameOfSetting);
+                Write({origin.x + Em() * 1.15f, origin.y + y}, pad + name + type - Em() * 1.75f, rh, c.enabled ? kWhite : kDim, nameOfSetting);
+                cells(y, {c.set, Level::Combo, false}, c.enabled);
+            }
+        }
+        for (const auto& d : l.drawers) {
+            const bool open = d.mod.empty() || isOpen(d.mod);
+            if (!d.mod.empty()) {
+                if (visible(y)) header(d.mod, d.rows.size(), d.set, y, open, pinned.d != &d, true);
+                y += rh;
+            }
+            if (!open) continue;
+            const int first = std::clamp(int((top - y) / rh), 0, int(d.rows.size()));
+            const int last = std::clamp(int((top + room.y - y) / rh) + 1, first, int(d.rows.size()));
+            for (int i = first; i < last; ++i) {
+                const Item& item = *d.rows[i];
+                const float ry = y + rh * float(i);
+                const bool on = (armour || !s.editAll) && selected && RowOf(item, *selected) && selected->builtIn == item.builtIn;
+                if (back(ry, i, on, std::format("##row{}{}{:08X}", id, item.builtIn ? "b" : "", item.id))) pick = &item;
+                if (item.id) Tip(std::format("{}\n{}, form ID {:08X}", item.name, item.plugin, item.id));
+                bool worn = armour ? (s.worn.hasArmour ? RowOf(item, s.worn.armour) : s.worn.inGame && !item.id) : false;
+                if (!armour) for (const auto& c : s.worn.capes) worn |= RowOf(item, c.item) && c.builtIn == item.builtIn;
+                const float x = origin.x + pad + Em() * .8f, space = name - Em() * 1.3f;
+                const float tag = worn ? WidthOf("worn") + Em() * .5f : 0;
+                const float tw = std::min(WidthOf(item.name), space - tag - Em() * .2f);
+                Write({x, origin.y + ry}, tw + 2, rh, kWhite, item.name);
+                if (worn) {
+                    const ImVec2 a{x + tw + Em() * .3f, origin.y + ry + rh * .12f}, b{a.x + tag - Em() * .1f, origin.y + ry + rh * .88f};
+                    g.outline(dl, a, b, kLine, 0, 0, 1);
+                    Write({a.x + Em() * .2f, origin.y + ry}, tag, rh, kDim, "worn");
+                }
+                Write({origin.x + pad + name, origin.y + ry}, type - Em() * .6f, rh, kDim, item.type);
+                if (!armour) {
+                    const auto n = Look(item.key, item.builtIn ? item.key : KeyOf(s.armour));
+                    cells(ry, n, n.draft || n.from == Level::Combo || n.from == Level::Cape);
+                }
+            }
+            y += rh * float(d.rows.size());
+        }
+        if (pinned.d) header(pinned.d->mod, pinned.d->rows.size(), pinned.d->set, top, true, false, true);
+        if (l.drawers.empty() || (search && std::all_of(l.drawers.begin(), l.drawers.end(), [](const auto& d) { return d.rows.empty(); }))) {
+            const bool none = (armour ? s.lists.armours : s.lists.capes).empty();
+            Write({origin.x + Em() * .6f, origin.y + bottom}, wide, rh, kDim, none ? (s.listsNote.empty() ? "Nothing found." : s.listsNote) : "Nothing found.");
+            if (none && !s.readingLists) { g.setPos({origin.x + Em() * .6f, origin.y + bottom + rh}); if (Button("Try again##" + id)) AskLists(); }
+        }
+        (void)view;
+        g.setPos({origin.x, origin.y + bottom});
+        g.dummy({1, 1});
+        if (pick) armour ? PickArmour(*pick) : PickCape(*pick);
+        if (load) {
+            s.editAll = false;
+            const auto find = [](const std::string& key, const std::vector<Item>& in) -> const Item* {
+                for (const auto& i : in) if (i.key == key && !i.variant) return &i;
+                for (const auto& i : in) if (i.key == key) return &i;
+                return nullptr;
+            };
+            const Combo c = *load;
+            const auto* on = c.armour.empty() ? nullptr : find(c.armour, s.lists.armours);
+            if (on) PickArmour(*on);
+            if (on && c.cape == c.armour) {
+                auto item = *on;
+                item.builtIn = true;
+                item.name = ComboName(c);
+                PickCape(item);
+            }
+            else if (const auto* i = find(c.cape, s.lists.capes); i && !c.cape.empty()) PickCape(*i);
+            else if (const auto* b = find(c.cape, s.builtIn); b && !c.cape.empty()) PickCape(*b);
+            s.armours.reveal = true;
+        }
+    }
+    g.endChild();
+    g.endChild();
+}
+
+void AskPreview(const Setup& set) {
+    if (!s.edit.preview || !s.cape || !s.armour || !s.game.loadPreview || !s.game.paint) return;
+    const bool fitted = set.mode == CapeMode::Full;
+    const auto want = std::format("{:X} {} {:X} {} {} {} {}", s.cape->id, s.cape->builtIn, s.armour->id, fitted,
+                                  set.useSingleWeightFits, set.closeCapeHoles, s.worn.inGame);
+    if (want != s.shown) {
+        s.shown = want;
+        const auto ticket = preview::Ticket();
+        if (!s.worn.inGame) preview::Fail(ticket, "Load a game first.");
+        else if (!s.game.loadPreview(ticket, s.cape->id, s.cape->builtIn, s.armour->id, fitted)) preview::Fail(ticket, "The game is not ready.");
+    }
+    dc::preview::Options o;
+    o.params = EffectiveSim(s.edit, set);
+    o.mode = int(set.mode);
+    o.hide = int(set.hide);
+    o.hideCape = set.hideCape;
+    o.hideCollar = set.hideCollar;
+    o.tuckUnder = Tucked(set);
+    if (fitted) o.fit = set.fit;
+    o.meshSubdivide = std::clamp(set.meshSubdivide, 0, 3);
+    o.shell = set.bodyShell;
+    o.running = s.run;
+    o.mark = s.mark;
+    preview::Set(o);
+}
+
+void DrawView(ImVec2 size, const Setup& set) {
+    ImVec2 at;
+    g.pos(&at);
+    AskPreview(set);
+
+    const bool open = g.beginChild("view", size, 0, 8);
+    if (open) {
+        const float mid = std::floor(size.y);
+        if (const float moved = g.scroll() - mid; s.wheelReady && std::fabs(moved) > 1.0f)
+            s.view.distance = std::clamp(s.view.distance * std::pow(1.1f, std::clamp(moved / (Em() * 5.0f), -4.0f, 4.0f)), 0.3f, 1.4f);
+        s.wheelReady = std::fabs(g.scroll() - mid) <= 1.0f || s.wheelReady;
+        g.setScroll(mid);
+        ImVec2 top;
+        g.pos(&top);
+
+        auto* dl = g.draw();
+        const ImVec2 end = at + size;
+        g.fill(dl, at, end, Rgb(53, 62, 66), 0, 0);
+        std::string say;
+        if (!s.edit.preview) say = "The picture is off. Switch it on on the Advanced page.";
+        else if (!s.cape) { s.previewHasNeckHole = false; say = "Pick a cape on the left."; }
+        else {
+            preview::State state{};
+            std::string why;
+            const auto frame = preview::Now(state, why);
+            if (state == preview::State::Failed) say = why;
+            else if (!frame) say = "Loading preview...";
+            else {
+                s.previewHasNeckHole = frame->hasNeckHole;
+                if (s.turnTo) {
+                    constexpr float kTurn = 6.2831853f;
+                    const float left = std::remainder(*s.turnTo - s.view.yaw, kTurn);
+                    s.view.yaw += left * .2f;
+                    if (std::fabs(left) < .01f) { s.view.yaw = *s.turnTo; s.turnTo.reset(); }
+                }
+                const float fine = std::min(1.0f, 1400.0f / std::max(size.x, size.y));
+                if (void* picture = s.game.paint(*frame, s.view, unsigned(std::max(16.0f, size.x * fine)), unsigned(std::max(16.0f, size.y * fine)), why))
+                    g.image(dl, picture, at, end, {0, 0}, {1, 1}, kWhite);
+                else say = why;
+            }
+        }
+        if (!say.empty()) {
+            const auto text = Folded(say);
+            g.drawText(dl, {at.x + std::max(8.0f, (size.x - WidthOf(text)) * .5f), at.y + size.y * .45f}, kWhite, text.c_str(), nullptr);
+        }
+        const float m = Em() * .45f, rh = Em() * 1.2f;
+        Write({at.x + m, at.y + m}, size.x - 2 * m, rh, kWhite, s.cape ? s.cape->name : "No cape");
+        Write({at.x + m, at.y + m + rh}, size.x - 2 * m, rh, Rgb(200, 206, 208), "on " + (s.armour ? s.armour->name : std::string("no armour")));
+        if (s.editAll) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Global preview");
+        else if (s.edit.forceGlobal) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Paused by Force global");
+
+        g.setPos({at.x + m, end.y - RowHeight() - m});
+        constexpr float kPi = 3.14159265f;
+        if (Button("Back")) s.turnTo = kPi;
+        Next();
+        if (Button("Side")) s.turnTo = kPi * .5f;
+        Next();
+        if (Button("Front")) s.turnTo = 0.0f;
+        Next();
+        if (Lit("Run", s.run, "Shows how the cape moves when you run.")) s.run = !s.run;
+        Next();
+        if (Lit("Mark clips", s.mark, "Marks armour poking through the cape in red.")) s.mark = !s.mark;
+        g.setPos(at);
+        g.area("##turn", size, 0);
+        if (g.active()) {
+            ImVec2 d;
+            g.dragDelta(&d, 0, 0.0f);
+            if (d.x || d.y) {
+                s.turnTo.reset();
+                s.view.yaw = std::remainder(s.view.yaw + d.x * .5f * kPi / 180, 2 * kPi);
+                s.view.pitch = std::clamp(s.view.pitch + d.y * .3f * kPi / 180, -.6f, 1.05f);
+                g.dragReset(0);
+            }
+        }
+        g.setPos(top);
+        g.dummy({1, size.y * 3});
+    }
+    g.endChild();
+}
+
+struct FitRow { int slot; const char* name; const char* tip; bool share; };
+constexpr FitRow kFit[] = {
+    {dc::Fitting::CollarHeight, "Neckline height", "Raises or lowers the inner edge at the neck. Use the Z slider under Collar position to move the whole collar.", false},
+    {dc::Fitting::Up, "Cape height", "Moves the whole cape up or down.", false},
+    {dc::Fitting::Back, "Distance from back", "How far the cape stands off the back.", false},
+    {dc::Fitting::Drop, "Where it drops", "Height at which the cape leaves the back and hangs free. Lower: it follows the back for longer.", false},
+    {dc::Fitting::Side, "Left / right", "Moves the whole cape to one side.", false},
+    {dc::Fitting::ShoulderWidth, "Shoulder width", "Wider or narrower at the top.", true},
+    {dc::Fitting::ShoulderHeight, "Shoulder height", "Lifts or lowers the cape on the shoulders.", false},
+    {dc::Fitting::Length, "Length", "Longer or shorter.", true},
+    {dc::Fitting::HemWidth, "Bottom width", "Wider or narrower at the bottom.", true},
+};
+constexpr FitRow kCollarFit[] = {
+    {dc::Fitting::CollarStart, "Collar start", "Sets the lower edge of the collar. Raise it to include less cloth when moving, resizing or hiding the collar.", false},
+    {dc::Fitting::NeckMoveX, "X  Left / right", "Moves the whole collar sideways. Positive values move it right.", false},
+    {dc::Fitting::NeckMoveY, "Y  Back / front", "Moves the whole collar back or forward. Positive values move it forward.", false},
+    {dc::Fitting::NeckMoveZ, "Z  Down / up", "Lifts or lowers the whole collar. Positive values lift it.", false},
+};
+constexpr FitRow kNeckFit[] = {
+    {dc::Fitting::NeckInnerX, "Inner X (L/R)", "Widens or narrows the inner collar opening left and right.", false},
+    {dc::Fitting::NeckInnerY, "Inner Y (F/B)", "Expands or shrinks the inner collar opening front and back.", false},
+    {dc::Fitting::NeckOuterX, "Outer X (L/R)", "Widens or narrows the outer edge of the collar ring left and right.", false},
+    {dc::Fitting::NeckOuterY, "Outer Y (F/B)", "Expands or shrinks the outer edge of the collar ring front and back.", false},
+    {dc::Fitting::NeckBothX, "Both X (L/R)", "Widens or narrows the whole collar opening left and right.", false},
+    {dc::Fitting::NeckBothY, "Both Y (F/B)", "Expands or shrinks the whole collar opening front and back.", false},
+};
+static_assert(std::size(kFit) + std::size(kCollarFit) + std::size(kNeckFit) == dc::Fitting::Count);
+
+void MyFittings(const std::string& cape, const std::string& armour, const Setup& set) {
+    if (!Popup("fittings")) return;
+    auto& list = s.edit.fittings;
+    Quiet(list.empty() ? "No fittings kept yet." : "Use a fitting");
+    int use = -1, drop = -1;
+    for (int i = 0; i < int(list.size()); ++i) {
+        if (Button(std::format("Delete##fit{}", i))) drop = i;
+        Next();
+        if (g.selectable(std::format("{}##use{}", list[i].name, i).c_str(), false, 0, {Em() * 12, 0})) use = i;
+    }
+    g.nextWidth(Em() * 11);
+    const bool typed = g.input("##fitname", "Name for this fitting", s.name, sizeof(s.name), 64  , nullptr, nullptr);
+    Next();
+    if (Button("Keep") || typed) {
+        if (const auto name = FittingName(s.name); !name.empty()) {
+            const auto it = std::find_if(list.begin(), list.end(), [&](const auto& f) { return f.name == name; });
+            if (it != list.end()) { it->fit = set.fit; it->fromPreset = false; }
+            else list.push_back({name, set.fit, false});
+            Changed(true);
+            s.note = "Fitting \"" + name + "\" kept in My fittings.";
+            s.name[0] = 0;
+            g.closePopup();
+        }
+    }
+    if (use >= 0) {
+        auto to = set;
+        to.fit = list[use].fit;
+        Draft(cape, armour, to);
+        g.closePopup();
+    }
+    if (drop >= 0) {
+        list.erase(list.begin() + drop);
+        Changed(true);
+    }
+    g.endPopup();
+}
+
+void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, const Setup& set) {
+    if (g.beginChild("fit", size, 1, 0)) {
+        g.fontScale(s.scale);
+        if (g.alignText) g.alignText();
+        Text("Manual fit");
+        g.sameLine(size.x - WidthOf("Close") - RowHeight() - Em() * .5f, -1.0f);
+        if (Button("Close##fit")) s.fitOpen = false;
+        Colored(kNote, "Experimental");
+        {
+            const float box = Em() * 3.6f;
+            auto drawFitRow = [&](const FitRow& row) {
+                const auto& k = dc::Fitting::kValues[row.slot];
+                const float scale = row.share ? 100.0f : kCmPerUnit;
+                const bool own = std::fabs(set.fit.v[row.slot] - k.def) > 1e-3f;
+                const auto label = std::string(row.name) + (row.share ? " %" : " (cm)");
+                Colored(own ? ImVec4{1, 1, 1, 1} : kQuiet, own ? label + "  *" : label);
+                Tip(row.tip);
+                float shown = set.fit.v[row.slot] * scale;
+                std::optional<float> to;
+                g.nextWidth(std::max(40.0f, Width() - box - Em() * .3f));
+                if (g.slider((std::string("##fit") + k.key).c_str(), &shown, k.min * scale, k.max * scale, "", kSliderClamp)) to = shown / scale;
+                if (g.hovered(0) && g.doubleClick(0)) { to = k.def; s.held = row.slot; }
+                else if (s.held == row.slot) {
+                    if (g.active()) to.reset();
+                    else s.held = -1;
+                }
+                Tip(std::string(row.tip) + " Double click sets it back.");
+                g.sameLine(0.0f, Em() * .3f);
+                g.nextWidth(box);
+                float typed = set.fit.v[row.slot] * scale;
+                if (g.number((std::string("##num") + k.key).c_str(), &typed, 0, 0, row.share ? "%.0f" : "%.1f", 0) && std::isfinite(typed)) to = typed / scale;
+                if (to) {
+                    auto n = set;
+                    n.fit.v[row.slot] = std::clamp(*to, k.min, k.max);
+                    Draft(cape, armour, n, false);
+                }
+            };
+            for (const auto& row : kFit) drawFitRow(row);
+            Title("Collar position");
+            for (const auto& row : kCollarFit) drawFitRow(row);
+            const bool anyNeck = set.fit.v[dc::Fitting::NeckInnerX] != 0.f ||
+                                 set.fit.v[dc::Fitting::NeckInnerY] != 0.f ||
+                                 set.fit.v[dc::Fitting::NeckOuterX] != 0.f ||
+                                 set.fit.v[dc::Fitting::NeckOuterY] != 0.f ||
+                                 set.fit.v[dc::Fitting::NeckBothX] != 0.f ||
+                                 set.fit.v[dc::Fitting::NeckBothY] != 0.f;
+            if (s.editAll || s.previewHasNeckHole || anyNeck) {
+                Title("Collar opening");
+                for (const auto& row : kNeckFit) drawFitRow(row);
+            }
+            Gap();
+            {
+                Only any(set.fit.any(), nullptr);
+                if (Button("Reset fitting")) {
+                    auto n = set;
+                    n.fit = {};
+                    Draft(cape, armour, n);
+                }
+            }
+            if (WidthOf("Reset fittingMy fittings") + RowHeight() * 4 < Width()) Next();
+            if (ListButton("My fittings", "fittings")) g.openPopup("fittings", 0);
+            MyFittings(cape, armour, set);
+        }
+        Quiet("Save keeps it for " + std::string(kLevels[int(s.editAll ? Level::All : s.scope)]) + ". My fittings keeps a copy for any cape.");
+    }
+    g.endChild();
+}
+
+bool SameLook(const dc::SimParams& a, const dc::SimParams& b) {
+    const auto eq = [](float x, float y) { return std::fabs(x - y) < 1e-3f; };
+    return eq(a.gravity, b.gravity) && eq(a.bendStiffness, b.bendStiffness) && eq(a.stretchStiffness, b.stretchStiffness) &&
+           eq(a.damping, b.damping) && eq(a.inertia, b.inertia) && eq(a.restFollow, b.restFollow) &&
+           eq(a.windResponse, b.windResponse) && eq(a.moveWind, b.moveWind) && eq(a.gustStrength, b.gustStrength) &&
+           eq(a.gustFreq, b.gustFreq);
+}
+
+void ResetSetupLook(Setup& set) {
+    const Setup d{};
+    ApplyPreset(Preset::Default, set.sim);
+    set.sim.furWeight = d.sim.furWeight;
+    set.sim.buoyancy = d.sim.buoyancy;
+    set.sim.wetStick = d.sim.wetStick;
+    set.sim.wetWeight = d.sim.wetWeight;
+    set.sim.wetStiffen = d.sim.wetStiffen;
+    set.sim.wetWindDrag = d.sim.wetWindDrag;
+    set.wetLook = d.wetLook;
+    set.wetDarken = d.wetDarken;
+    set.wetGlossBoost = d.wetGlossBoost;
+}
+
+void ResetSetupFit(Setup& set) {
+    const Setup d{};
+    set.bodyShell = d.bodyShell;
+    set.useSingleWeightFits = d.useSingleWeightFits;
+    set.closeCapeHoles = d.closeCapeHoles;
+    set.meshSubdivide = d.meshSubdivide;
+    set.gearClearanceOffset = d.gearClearanceOffset;
+    auto& p = set.sim;
+    const auto& q = d.sim;
+    p.faceContacts = q.faceContacts;
+    p.bodyMargin = q.bodyMargin;
+    p.limbMargin = q.limbMargin;
+    p.steadyShoulders = q.steadyShoulders;
+    p.shoulderClampHeight = q.shoulderClampHeight;
+    p.avoidShoulderSpikes = q.avoidShoulderSpikes;
+    p.outerGearSandwich = q.outerGearSandwich;
+    p.gearMargin = q.gearMargin;
+    p.gearFriction = q.gearFriction;
+    p.gearMaxOffset = q.gearMaxOffset;
+    p.hideCapeAtNeck = q.hideCapeAtNeck;
+}
+
+void DrawSetupLook(const std::string& cape, const std::string& armour, Setup& set) {
+    auto& p = set.sim;
+    bool edited = false;
+    bool instant = false;
+    auto dCheck = [&](const char* label, bool& v, std::string_view tip) {
+        if (g_hide) return false;
+        const bool hit = g.checkbox(label, &v);
+        Tip(tip);
+        if (hit) { edited = true; instant = true; }
+        return hit;
+    };
+    auto dSlide = [&](const char* label, float& v, float lo, float hi, const char* fmt, std::string_view tip, float scale = 1.0f) {
+        if (g_hide) return;
+        Label(label, tip);
+        float shown = v * scale;
+        if (g.slider((std::string("##sl") + label).c_str(), &shown, lo * scale, hi * scale, fmt, kSliderClamp) && std::isfinite(shown)) {
+            v = std::clamp(shown / scale, lo, hi);
+            edited = true;
+        }
+        Tip(tip);
+    };
+    auto dPct = [&](const char* label, float& v, float lo, float hi, std::string_view tip) { dSlide(label, v, lo, hi, "%.0f%%", tip, 100.0f); };
+
+    Only on(s.edit.enabled, kNeedsOn);
+    Title("Fabric");
+    constexpr struct { Preset preset; const char* name; const char* tip; } kFabrics[] = {
+        {Preset::Default, "Default", "The settings the mod ships with."},
+        {Preset::HeavyWool, "Heavy wool", "Hangs heavy and firm, calm in the wind."},
+        {Preset::ImperialLinen, "Linen", "Medium weight, medium wind."},
+        {Preset::FlowingSilk, "Silk", "Light and soft, flutters a lot."},
+    };
+    int fabric = -1;
+    for (int i = 0; i < 4; ++i) {
+        auto q = p;
+        ApplyPreset(kFabrics[i].preset, q);
+        if (fabric < 0 && SameLook(p, q)) fabric = i;
+        if (i) Next();
+        if (Lit(std::string(kFabrics[i].name) + "##fab", fabric == i, kFabrics[i].tip)) {
+            ApplyPreset(kFabrics[i].preset, p);
+            edited = true;
+            instant = true;
+        }
+    }
+    Quiet(fabric < 0 ? "Custom mix. Picking a fabric replaces weight, swing and wind below."
+                     : "Picking a fabric sets weight, swing and wind below.");
+
+    Title("Weight and swing");
+    dPct("Weight", p.gravity, 0.2f, 2.5f, "Low: floats. High: hangs down and falls fast. 100% is normal gravity.");
+    dPct("Stiffness", p.bendStiffness, 0.0f, 0.9f, "0% folds like silk, 35% like linen, 70% like thick wool. Fur and layered capes keep at least 25%.");
+    dPct("Swing", p.inertia, 0.0f, 1.0f, "How far the cape swings when you start, stop, jump or turn. 0%: it hardly swings.");
+    dSlide("How fast the swing calms", p.damping, 0.4f, 10.0f, "%.1f", "Low: the cape swings on for a while. High: it calms down fast. Fur and layered capes keep at least 1.6.");
+    dPct("Extra weight of fur cloaks", p.furWeight, 0.0f, 1.0f, "0%: fur and pelt cloaks move like a cape. 100%: much heavier.");
+
+    Title("Wind");
+    dPct("Weather wind", p.windResponse, 0.0f, 4.0f, "How strongly the wind of the weather moves the cape. 0%: not at all.");
+    dPct("Wind from running and riding", p.moveWind, 0.0f, 2.0f, "How far the cape lifts behind you when you move fast.");
+    dPct("Flutter", p.gustStrength, 0.0f, 2.5f, "Ripples and gusts running down the cape.");
+
+    Title("Rain and water (experimental)");
+    if (s.editAll) {
+        Check("Capes get wet", s.edit.wetness, "Global timer. Rain and water soak cloaks until they dry.");
+        Only wet(s.edit.wetness, "Needs \"Capes get wet\".");
+        Slide("Time to soak in rain", s.edit.rainSoakTime, 5.0f, 300.0f, "%.0f s", "Global. In heavy rain, from dry to soaked.");
+        Slide("Time to dry", s.edit.dryTime, 10.0f, 600.0f, "%.0f s", "Global. Out of the rain. Faster near a fire.");
+    }
+    {
+        Only wet(s.edit.wetness, "Needs \"Capes get wet\" (in GLOBAL).");
+        dPct("Clings to the body", p.wetStick, 0.0f, 1.0f, "How closely a soaked cape lies on the back and legs.");
+        dCheck("Wet capes look darker", set.wetLook, "A soaked cape is drawn darker and glossier.");
+        Only look(set.wetLook, "Needs \"Wet capes look darker\".");
+        dPct("How much darker", set.wetDarken, 0.0f, 0.7f, "When soaked.");
+        dSlide("Wet gloss boost", set.wetGlossBoost, 1.0f, 4.0f, "%.2fx", "Specular sheen boost when soaked.");
+    }
+    if (g.header ? g.header("Fine tuning##setup", 0) : (Title("Fine tuning"), true)) {
+        dPct("Pull back to its own shape", p.restFollow, 0.0f, 0.3f, "0%: free cloth. Higher: the cape returns to the shape of its mesh.");
+        dSlide("Speed of the flutter", p.gustFreq, 0.5f, 6.0f, "%.1f per second", "Ripples per second.");
+        dPct("Floats in water", p.buoyancy, 0.0f, 1.5f, "0%: sinks. 100% and more: rises when you swim.");
+        Only wet(s.edit.wetness, "Needs \"Capes get wet\" (in GLOBAL).");
+        dPct("Heavier when wet", p.wetWeight, 0.0f, 1.5f, "Added weight of a soaked cape.");
+        dPct("Stiffer when wet", p.wetStiffen, 0.0f, 1.0f, "Added stiffness of a soaked cape.");
+        dSlide("Calmer in wind when wet", p.wetWindDrag, 0.0f, 5.0f, "%.1f", "0: catches wind as when dry. 5: hardly moves in the wind.");
+    }
+    Gap();
+    if (Button("Reset look & motion##setup", "Resets Look & motion settings for this setup to defaults.")) {
+        ResetSetupLook(set);
+        if (s.editAll) {
+            const Config d{};
+            s.edit.wetness = d.wetness;
+            s.edit.rainSoakTime = d.rainSoakTime;
+            s.edit.dryTime = d.dryTime;
+            Changed();
+        }
+        edited = true;
+        instant = true;
+    }
+    if (edited) Draft(cape, armour, set, instant);
+}
+
+void DrawSetupFit(const std::string& cape, const std::string& armour, Setup& set) {
+    auto& p = set.sim;
+    bool edited = false;
+    bool instant = false;
+    auto dCheck = [&](const char* label, bool& v, std::string_view tip) {
+        if (g_hide) return false;
+        const bool hit = g.checkbox(label, &v);
+        Tip(tip);
+        if (hit) { edited = true; instant = true; }
+        return hit;
+    };
+    auto dSlide = [&](const char* label, float& v, float lo, float hi, const char* fmt, std::string_view tip, float scale = 1.0f) {
+        if (g_hide) return;
+        Label(label, tip);
+        float shown = v * scale;
+        if (g.slider((std::string("##sf") + label).c_str(), &shown, lo * scale, hi * scale, fmt, kSliderClamp) && std::isfinite(shown)) {
+            v = std::clamp(shown / scale, lo, hi);
+            edited = true;
+        }
+        Tip(tip);
+    };
+    auto dGauge = [&](const char* label, float& v, float lo, float hi, std::string_view tip) { dSlide(label, v, lo, hi, "%.1f cm", tip, kCm); };
+    auto dPct = [&](const char* label, float& v, float lo, float hi, std::string_view tip) { dSlide(label, v, lo, hi, "%.0f%%", tip, 100.0f); };
+
+    Only on(s.edit.enabled, kNeedsOn);
+    Title("Armour and body (experimental)");
+    dCheck("Follow the shape of the armour", set.bodyShell, "The cape lies on the armour you wear. Off: it only keeps clear of a plain body shape.");
+    dGauge("Gap to body and armour", p.bodyMargin, 0.0f, 4.0f, "Raise it if armour pokes through the cape. Too much makes the cape stand off.");
+    dGauge("Gap to arms and legs", p.limbMargin, 0.0f, 4.0f, "Raise it if arms or legs poke through the cape.");
+    dCheck("Check armour and belt edges", p.faceContacts, "Also keeps edges and spikes from passing between two points of the cape.");
+    dCheck("Use fits made for one body weight", set.useSingleWeightFits, "Fits made in Blender for one body weight only. Off: those capes are fitted automatically.");
+
+    Title("Shoulders");
+    dCheck("Steady shoulders", p.steadyShoulders, "Keeps wind and swing off the collar and shoulders.");
+    {
+        Only steady(p.steadyShoulders, "Needs \"Steady shoulders\".");
+        dGauge("The cape moves up to", p.shoulderClampHeight, dc::kClampMin, dc::kClampMax,
+               "Height on the upper back. Higher: more of the cape moves.");
+    }
+    {
+        Only edges(p.faceContacts, "Needs \"Check armour and belt edges\".");
+        dCheck("Avoid shoulder spikes", p.avoidShoulderSpikes, "Draws the cape towards the neck on a side with spikes.");
+    }
+
+    Title("Backpacks, quivers and weapons on the back (experimental)");
+    dCheck("Keep the cape under them", p.outerGearSandwich, "Presses the cape down under whatever you carry on your back.");
+    {
+        Only gear(p.outerGearSandwich, "Needs \"Keep the cape under them\".");
+        dGauge("Gap under them", p.gearMargin, 0.0f, 3.0f, "Space between the cape and what lies on it.");
+        dPct("Grip under them", p.gearFriction, 0.0f, 1.0f, "How firmly the cape is held where something presses on it.");
+        dCheck("Move them outwards if there is no room", set.gearClearanceOffset, "Makes room for the cape between bulky armour and what you carry.");
+        Only move(set.gearClearanceOffset, "Needs \"Move them outwards if there is no room\".");
+        dGauge("Move them at most", p.gearMaxOffset, 0.0f, 16.0f, "Quivers on bulky armour need about 11 cm.");
+    }
+
+    Title("What still clips");
+    {
+        Only shape(set.bodyShell, kNeedsShape);
+        dCheck("Hide the cape inside neck and head", p.hideCapeAtNeck, "Parts of the cape are not drawn while they are inside the neck or head.");
+    }
+    dCheck("Close holes in capes", set.closeCapeHoles, "Joins split seams and fills small holes. Leave off for capes torn on purpose.");
+    {
+        g.alignText();
+        Quiet("Mesh detail");
+        g.sameLine(0.0f, Em() * 0.6f);
+        int subdiv = std::clamp(set.meshSubdivide, 0, 3);
+        if (Segments("subdivfit", kSubdivNames, kSubdivTips, subdiv)) {
+            set.meshSubdivide = subdiv;
+            edited = true;
+            instant = true;
+        }
+    }
+    Gap();
+    if (Button("Reset fitting & clipping##setup", "Resets Fitting & clipping settings for this setup to defaults.")) {
+        ResetSetupFit(set);
+        edited = true;
+        instant = true;
+    }
+    if (edited) Draft(cape, armour, set, instant);
+}
+
+void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& selectedArmour) {
+    if (g.beginChild("setup", size, 1, 8 | 16)) {
+        g.fontScale(s.scale);
+        const auto cape = s.editAll ? std::string{} : selectedCape;
+        const auto armour = s.editAll ? std::string{} : selectedArmour;
+        g.alignText();
+        if (s.editAll) {
+            Colored(s.edit.forceGlobal ? ImVec4{0.91f, 0.71f, 0.30f, 1} : ImVec4{1, 1, 1, 1},
+                    s.edit.forceGlobal ? "GLOBAL settings (forced)" : "GLOBAL settings");
+        } else if (s.cape) {
+            Text(s.cape->name + (s.armour ? " on " + s.armour->name : std::string{}));
+            if (!cape.empty()) {
+                Next();
+                OverrideToggle(cape, armour, "override");
+            }
+            if (s.edit.forceGlobal && !s.editAll) {
+                Colored({0.91f, 0.71f, 0.30f, 1}, "Force global is on — in-game uses GLOBAL settings.");
+                if (Button("Edit GLOBAL##fg", "Switch to GLOBAL settings.")) s.editAll = true;
+                Next();
+                if (Button("Turn off Force global##fg", "Use per-cape and per-combo settings in-game.")) {
+                    s.edit.forceGlobal = false;
+                    Changed(true);
+                    ++s.rev;
+                }
+            }
+        } else {
+            Quiet("Pick a cape or GLOBAL on the left.");
+        }
+        const auto n = Look(cape, armour);
+        if (!s.editAll && !s.cape) Quiet("Pick a cape to change its settings.");
+        else if (!s.editAll && cape.empty()) Wrapped(kMadeInPlay);
+        else if (!s.editAll && Inactive(cape, armour)) {
+            StateOf(n);
+            const auto& set = n.set;
+            Text(std::string("Mode  ") + kModeShort[int(set.mode)]);
+            if (set.mode == CapeMode::Full) Text(std::string("Shoulders  ") + kShoulderNames[set.tuckUnder]);
+            if (set.mode != CapeMode::Off) {
+                Text(std::string("Hide armour  ") + kHideNames[int(set.hide)]);
+                Text(std::string("Hide cape  ") + kHideCapeNames[set.hideCape]);
+                Text(std::string(kHideCollar) + (set.hideCollar ? "  On" : "  Off"));
+            }
+            Quiet("Turn on the override to restore and edit its settings.");
+            if (Button("Forget override", "Remove the inactive settings for this selection.")) Forget(cape, armour);
+        } else {
+            constexpr const char* kSubTabs[3] = {"Physics & hiding", "Look & motion", "Fitting & clipping"};
+            constexpr const char* kSubTips[3] = {
+                "Set the physics and shoulder fit. Hide clipping on the armour, cape or collar.",
+                "Fabric weight, swing, wind, flutter, water and wetness.",
+                "Armour shape, steady shoulders, back gear and clipping.",
+            };
+            Segments("setuptab", kSubTabs, kSubTips, s.setupTab);
+            const float footerH = RowHeight() * 2.55f + Em() * .4f;
+            ImVec2 avail;
+            g.available(&avail);
+            const float bodyH = std::max(RowHeight() * 2.0f, avail.y - footerH);
+            auto set = n.set;
+            if (g.beginChild("setup_body", {0.0f, bodyH}, 1, 0)) {
+                g.fontScale(s.scale);
+                if (s.setupTab == 0) {
+                    const float column = std::max(Em() * 6.6f, WidthOf("Shoulder fit") + Em() * .4f);
+                    const auto label = [&](const char* text) { g.alignText(); Quiet(text); g.sameLine(column, -1.0f); };
+                    int mode = int(set.mode), hide = int(set.hide);
+                    label("Physics");
+                    if (Segments("mode", kModeShort, kModeTips, mode)) { set.mode = CapeMode(mode); Draft(cape, armour, set); }
+                    if (set.mode == CapeMode::Full) {
+                        label("Shoulder fit");
+                        int shoulder = int(set.tuckUnder);
+                        if (Segments("shoulder", kShoulderNames, kShoulderTips, shoulder)) { set.tuckUnder = shoulder != 0; Draft(cape, armour, set); }
+                        if (column + WidthOf("Over shoulder padsTuck underAdjust fitting") + Em() * 4.f < Width()) Next();
+                        if (Lit("Adjust fitting", s.fitOpen, "Adjust the cape, shoulders, collar position and opening.")) s.fitOpen = !s.fitOpen;
+                    } else {
+                        Quiet(kModeTips[mode]);
+                        if (set.fit.any() || set.tuckUnder) Quiet("Fitting settings are inactive.");
+                    }
+                    if (set.mode != CapeMode::Off) {
+                        label("Hide armour");
+                        if (Segments("hide", kHideNames, kHideTips, hide)) { set.hide = HideMode(hide); Draft(cape, armour, set); }
+                        label("Hide cape");
+                        int hideCape = int(set.hideCape);
+                        if (Segments("hidecape", kHideCapeNames, kHideCapeTips, hideCape)) { set.hideCape = hideCape != 0; Draft(cape, armour, set); }
+                        {
+                            Only shape(set.bodyShell, kNeedsShape);
+                            if (column + WidthOf("OffTo collar") + WidthOf(kHideCollar) + RowHeight() * 4 < Width()) Next();
+                            if (g.checkbox(kHideCollar, &set.hideCollar)) Draft(cape, armour, set);
+                            Tip(kHideCollarTip);
+                        }
+                        if (set.hideCape) Quiet(kHideCapeTips[1]);
+                        else if (Tucked(set)) Quiet("Tuck under still hides shoulder patches.");
+                        label("Mesh detail");
+                        int subdiv = std::clamp(set.meshSubdivide, 0, 3);
+                        if (Segments("subdiv", kSubdivNames, kSubdivTips, subdiv)) { set.meshSubdivide = subdiv; Draft(cape, armour, set); }
+                        bool closeHoles = set.closeCapeHoles;
+                        if (g.checkbox("Close holes in capes##phys", &closeHoles)) {
+                            set.closeCapeHoles = closeHoles;
+                            Draft(cape, armour, set);
+                        }
+                        Tip("Joins split seams and fills small holes. Leave off for capes torn on purpose.");
+                    }
+                } else if (s.setupTab == 1) {
+                    DrawSetupLook(cape, armour, set);
+                } else {
+                    DrawSetupFit(cape, armour, set);
+                }
+            }
+            g.endChild();
+
+            if (!s.note.empty()) Colored(kGood, s.note);
+            else if (!s.wearNote.empty()) Colored(kGood, s.wearNote);
+            else if (s.editAll && !n.draft) Quiet("Global settings. Active overrides take priority unless Force global is on.");
+            else StateOf(n);
+
+            const auto narrow = Narrowest(armour);
+            {
+                const bool can = n.draft || (!s.editAll && (s.scope != narrow || n.from != narrow));
+                Only on(can, "Nothing to save.");
+                if (Lit(s.editAll ? "Save global##pair" : "Save##pair", can)) {
+                    Keep(cape, armour, s.editAll ? Level::All : s.scope);
+                    if (!s.editAll) s.scope = narrow;
+                }
+            }
+            if (!s.editAll) {
+                Next();
+                if (ListButton(std::string("for ") + kLevels[int(s.scope)], "scope")) g.openPopup("scope", 0);
+            }
+            if (!s.editAll && Popup("scope")) {
+                Quiet("Save these settings for");
+                for (const auto level : {Level::Combo, Level::Cape, Level::Armour, Level::All}) {
+                    if (armour.empty() && (level == Level::Combo || level == Level::Armour)) continue;
+                    std::string text = kLevels[int(level)];
+                    text[0] = char(text[0] - ('a' - 'A'));
+                    if (g.selectable((text + "##scope" + std::to_string(int(level))).c_str(), level == s.scope, 0, {})) { s.scope = level; s.note.clear(); }
+                }
+                g.endPopup();
+            }
+            if (!s.editAll) {
+                Next();
+                if (Button("Apply as global", "Copies this setup into Global settings.")) {
+                    s.edit.all = n.set;
+                    SyncGlobal(s.edit);
+                    s.drafts.erase(Pair{});
+                    Changed(true);
+                    ++s.rev;
+                    s.note = "Applied setup as Global settings.";
+                }
+            }
+            Next();
+            if (ListButton("Load", "load")) g.openPopup("load", 0);
+            if (Popup("load")) {
+                Quiet("Load the settings of");
+                const auto line = [&](const std::string& name, const Setup& from, int id) {
+                    const auto text = std::format("{}  ({}{}{}{}{}{})##load{}", name, kModeShort[int(from.mode)],
+                                                  Tucked(from) ? ", tuck under" : "",
+                                                  from.mode != CapeMode::Off ? ", hide armour " + Lower(kHideNames[int(from.hide)]) : "",
+                                                  from.mode != CapeMode::Off && from.hideCape ? ", hide cape to collar" : "",
+                                                  from.mode != CapeMode::Off && from.hideCollar ? ", hide collar clipping" : "",
+                                                  from.mode == CapeMode::Full && from.fit.any() ? ", manual fit" : "", id);
+                    if (g.selectable(text.c_str(), false, 0, {})) Draft(cape, armour, from);
+                };
+                line("GLOBAL", s.edit.all, -1);
+                for (int i = 0; i < int(s.edit.combos.size()); ++i) {
+                    const auto& entry = s.edit.combos[i];
+                    line(entry.enabled ? ComboName(entry) : "[Inactive] " + ComboName(entry), entry.set, i);
+                }
+                g.endPopup();
+            }
+            Next();
+            {
+                Only on(n.draft, "Nothing was changed.");
+                if (Button("Reload", "Back to the last saved setting.")) {
+                    s.drafts.erase({cape, armour});
+                    s.changed = true;
+                    ++s.rev;
+                    s.note = "Back to the last saved setting.";
+                }
+            }
+            if (!s.editAll) {
+                Next();
+                Only on(n.from != Level::All, "Nothing of its own is saved for it.");
+                if (Button("Forget", std::string("Removes the setting for ") + kLevels[int(n.from)] + ".")) Forget(cape, armour);
+            }
+            if (s.cape && s.armour) {
+                Next();
+                bool worn = s.worn.hasArmour ? RowOf(*s.armour, s.worn.armour) : !s.armour->id;
+                worn &= std::any_of(s.worn.capes.begin(), s.worn.capes.end(), [](const auto& c) { return RowOf(*s.cape, c.item) && c.builtIn == s.cape->builtIn; });
+                Only on(!worn && !s.wearing && s.worn.inGame, worn ? "You wear it." : nullptr);
+                if (Button("Wear it", "Puts both on. What you do not have is added to your inventory.")) {
+                    s.wearing = s.game.wear && s.game.wear(s.cape->builtIn ? 0 : s.cape->id, s.armour->id);
+                    s.wearNote = s.wearing ? "Putting it on..." : "The game is not ready. Try again in a moment.";
+                    s.note.clear();
+                }
+            }
+            Next();
+            if (Button("Export", "Saves setups to a shareable .ini in Data\\SKSE\\Plugins\\DynamicCloaks\\.")) {
+                std::string raw = s.editAll ? "Global"
+                                            : (s.cape ? (s.armour && !armour.empty() ? s.cape->name + " on " + s.armour->name : s.cape->name)
+                                                      : "Preset");
+                const auto stem = PresetFileName(raw);
+                std::snprintf(s.exportName, sizeof(s.exportName), "%s", stem.empty() ? "Preset" : stem.c_str());
+                g.openPopup("export_preset", 0);
+            }
+            if (Popup("export_preset")) {
+                Quiet("File name (in SKSE/Plugins/DynamicCloaks/)");
+                g.nextWidth(Em() * 16.0f);
+                g.input("##exportname", "Preset name", s.exportName, sizeof(s.exportName), 0, nullptr, nullptr);
+                Gap();
+                const auto writeOut = [&](const std::vector<Combo>& combos, const std::vector<NamedFitting>& fittings) {
+                    std::string stem = PresetFileName(s.exportName);
+                    if (stem.empty()) stem = "Preset";
+                    const auto path = PresetsDir() / (stem + ".ini");
+                    if (ExportPreset(path, combos, fittings))
+                        s.note = "Exported to SKSE/Plugins/DynamicCloaks/" + stem + ".ini";
+                    else
+                        s.note = "Could not write preset file.";
+                    g.closePopup();
+                };
+                if (!s.editAll) {
+                    if (Button("Export this setup")) {
+                        auto keys = KeysOf(s.scope, cape, armour);
+                        if (s.scope == Level::All) keys = {cape, armour};
+                        writeOut({{keys.first, keys.second, n.set, true, false}}, {});
+                    }
+                    Next();
+                }
+                std::vector<Combo> myCombos;
+                std::vector<NamedFitting> myFittings;
+                for (const auto& e : s.edit.combos)
+                    if (!e.fromPreset) myCombos.push_back(e);
+                for (const auto& nf : s.edit.fittings)
+                    if (!nf.fromPreset) myFittings.push_back(nf);
+                {
+                    Only has(!myCombos.empty() || !myFittings.empty(), "No custom setups or fittings saved yet.");
+                    if (Button("Export all my setups")) writeOut(myCombos, myFittings);
+                }
+                Next();
+                if (Button("Cancel##export")) g.closePopup();
+                g.endPopup();
+            }
+        }
+    }
+    g.endChild();
+}
+
+void DrawWorn() {
+    const auto& w = s.worn;
+    const char* say = !s.edit.enabled ? "Dynamic Cloaks is switched off. Capes use their own physics." : !w.known ? "Looking at what you wear..."
+                      : !w.inGame ? "Load a game first." : !s.stats.canDraw ? "Capes cannot be moved in this game setup."
+                      : w.capes.empty() ? "You are not wearing a cape." : !s.edit.player ? "Your own cape is switched off on the NPCs & performance page." : nullptr;
+    g.alignText();
+    if (say) { Quiet(say); return; }
+    const auto armour = w.hasArmour ? w.armour.key : std::string{};
+    const auto shown = WithDrafts();
+    int i = 0;
+    for (const auto& c : w.capes) {
+        const auto n = Look(c.item.key, armour);
+        g.alignText();
+        Quiet(i ? "And" : "Wearing now");
+        Next();
+        Text(CapeName(c) + (c.builtIn ? "" : " on " + (w.hasArmour ? w.armour.name : std::string("no armour"))));
+        const auto status = StatusOf(c, w, shown, s.stats, Frozen());
+        if (c.item.key.empty()) {
+            Next();
+            Quiet(kMadeInPlay);
+        } else {
+            Next();
+            StateOf(n);
+            Next();
+            if (Button(std::format("Show it##{}", i))) {
+                s.editAll = false;
+                s.capes.query[0] = s.armours.query[0] = 0;
+                s.onlySet = false;
+                PickArmour(w.hasArmour ? w.armour : BareSkin());
+                auto item = c.item;
+                item.builtIn = c.builtIn;
+                item.name = CapeName(c);
+                PickCape(item);
+                s.capes.reveal = s.armours.reveal = true;
+                ++s.rev;
+            }
+        }
+        if (status.tone != Tone::Good) Show(status);
+        ++i;
+    }
+}
+
+void DrawCapes() {
+    ExperimentalNotice();
+    AskWorn();
+    DrawWorn();
+    {
+        g.alignText();
+        if (g.checkbox("Force global##topforce", &s.edit.forceGlobal)) {
+            if (s.edit.forceGlobal) s.editAll = true;
+            Changed(true);
+            ++s.rev;
+        }
+        Tip("Overrides all per-cape and per-combo settings with Global at runtime without erasing saved overrides.");
+        Next();
+        if (Button("Apply global to all##topapply", "Overwrites and clears all saved per-cape and per-combo overrides with Global settings.")) {
+            g.openPopup("apply_all_confirm", 0);
+        }
+        if (Popup("apply_all_confirm")) {
+            Wrapped("Overwrite and clear all saved per-cape and per-combo overrides with Global settings?");
+            Gap();
+            if (Button("Apply##confirmall")) {
+                if (const auto it = s.drafts.find(Pair{}); it != s.drafts.end()) s.edit.all = it->second;
+                SyncGlobal(s.edit);
+                s.edit.combos.clear();
+                s.drafts.clear();
+                Changed(true);
+                ++s.rev;
+                s.note = "Applied Global settings to all capes.";
+                g.closePopup();
+            }
+            Next();
+            if (Button("Cancel##confirmall")) g.closePopup();
+            g.endPopup();
+        }
+        if (s.edit.forceGlobal) {
+            Next();
+            Colored({0.91f, 0.71f, 0.30f, 1}, "Force global active — overrides paused.");
+        }
+    }
+    Gap();
+    if (s.saveFailed) SaveNote();
+    if (!s.cape && s.editAll) s.cape = PreviewCapeItem();
+    if (!s.armour) s.armour = BareSkin();
+    ImVec2 at, room;
+    g.pos(&at);
+    g.available(&room);
+    const float gap = Em() * .3f, left = std::floor(room.x * .365f), right = std::floor(room.x * .2f), middle = room.x - left - right - 2 * gap;
+    const float setup = s.setupTab == 0 ? std::min(room.y * .48f, RowHeight() * 10 + Em() * 4.5f) : room.y * .62f, view = room.y - setup - gap;
+    DrawList(false, {left, room.y});
+    const auto cape = s.editAll ? std::string{} : KeyOf(s.cape);
+    const auto armour = s.editAll ? std::string{} : KeyOf(s.armour);
+    const auto n = Look(cape, armour);
+    const bool canFit = n.set.mode == CapeMode::Full && (s.editAll || (!cape.empty() && !Inactive(cape, armour)));
+    const float fit = s.fitOpen && canFit ? std::min(Em() * 13.0f, middle * .45f) : 0.0f;
+    g.setPos({at.x + left + gap, at.y});
+    DrawView({middle - (fit ? fit + gap : 0), view}, n.set);
+    if (fit) {
+        g.setPos({at.x + left + gap + middle - fit, at.y});
+        DrawFit({fit, view}, cape, armour, n.set);
+    }
+    g.setPos({at.x + left + gap, at.y + view + gap});
+    DrawSetup({middle, setup}, KeyOf(s.cape), KeyOf(s.armour));
+    g.setPos({at.x + left + middle + 2 * gap, at.y});
+    DrawList(true, {right, room.y});
+    if (s.dragging && !g.anyActive()) {
+        s.dragging = false;
+        s.changed = true;
+    }
+}
+
+void DrawPlain() {
+    Config& c = s.edit;
+    ExperimentalNotice();
+    AskWorn();
+    if (g.wide) {
+        if (Lit("Open Cape Studio", true)) s.window = true;
+    } else {
+        Colored(kNote, "The list of capes and the preview need a newer SKSE Menu Framework. Here you can set all capes at once.");
+    }
+    Check("Dynamic Cloaks on", c.enabled, kOffTip);
+    const auto& w = s.worn;
+    if (!w.known) Quiet("Looking at what you wear...");
+    else if (!w.inGame) Quiet("Load a game first.");
+    else if (!s.stats.canDraw) Show({Tone::Bad, "Capes cannot be moved in this game setup", "Reason: " + s.stats.renderStatus});
+    else if (w.capes.empty()) Quiet("You are not wearing a cape.");
+    else if (c.enabled && c.player) for (const auto& cape : w.capes) Show(StatusOf(cape, w, WithDrafts(), s.stats, Frozen()));
+    if (g.wide) return;
+    Only on(c.enabled, kNeedsOn);
+    Title("GLOBAL");
+    Check("Force global", c.forceGlobal, "Overrides all per-cape and per-combo settings with Global at runtime without erasing saved overrides.");
+    std::vector<Option> modes, hides;
+    for (int i = 0; i < 3; ++i) { modes.push_back({kModeShort[i], kModeTips[i]}); hides.push_back({kHideNames[i], kHideTips[i]}); }
+    int mode = int(c.all.mode), hide = int(c.all.hide);
+    if (Choose("all", modes, mode)) { c.all.mode = CapeMode(mode); SyncGlobal(c); Changed(true); }
+    Quiet(kModeTips[mode]);
+    if (c.all.mode == CapeMode::Full) {
+        Title("Fitting (experimental)");
+        int shoulder = int(c.all.tuckUnder);
+        if (Choose("shoulder", {{kShoulderNames[0], kShoulderTips[0]}, {kShoulderNames[1], kShoulderTips[1]}}, shoulder)) {
+            c.all.tuckUnder = shoulder != 0;
+            SyncGlobal(c);
+            Changed(true);
+        }
+        for (const auto& row : kFit) {
+            const auto& k = dc::Fitting::kValues[row.slot];
+            auto& value = c.all.fit.v[row.slot];
+            if (row.share) Percent(row.name, value, k.min, k.max, row.tip);
+            else Gauge(row.name, value, k.min, k.max, row.tip);
+        }
+        Title("Collar position");
+        for (const auto& row : kCollarFit) {
+            const auto& k = dc::Fitting::kValues[row.slot];
+            Gauge(row.name, c.all.fit.v[row.slot], k.min, k.max, row.tip);
+        }
+        Title("Collar opening");
+        for (const auto& row : kNeckFit) {
+            const auto& k = dc::Fitting::kValues[row.slot];
+            Gauge(row.name, c.all.fit.v[row.slot], k.min, k.max, row.tip);
+        }
+    }
+    if (c.all.mode != CapeMode::Off) {
+        Title("Hide armour (experimental)");
+        if (Choose("hide", hides, hide)) { c.all.hide = HideMode(hide); SyncGlobal(c); Changed(true); }
+        Title("Hide cape (experimental)");
+        int hideCape = int(c.all.hideCape);
+        if (Choose("hidecape", {{kHideCapeNames[0], kHideCapeTips[0]}, {kHideCapeNames[1], kHideCapeTips[1]}}, hideCape)) {
+            c.all.hideCape = hideCape != 0;
+            SyncGlobal(c);
+            Changed(true);
+        }
+        Quiet(kHideCapeTips[hideCape]);
+        {
+            Only shape(c.all.bodyShell, kNeedsShape);
+            Check(kHideCollar, c.all.hideCollar, kHideCollarTip);
+        }
+        Title("Mesh detail");
+        int subdiv = std::clamp(c.all.meshSubdivide, 0, 3);
+        if (Choose("subdiv", {{kSubdivNames[0], kSubdivTips[0]}, {kSubdivNames[1], kSubdivTips[1]},
+                              {kSubdivNames[2], kSubdivTips[2]}, {kSubdivNames[3], kSubdivTips[3]}}, subdiv)) {
+            c.all.meshSubdivide = subdiv;
+            SyncGlobal(c);
+            Changed(true);
+        }
+    }
+    Title("Look & motion (Global)");
+    Percent("Weight", c.all.sim.gravity, 0.2f, 2.5f, "Global gravity scale.");
+    Percent("Stiffness", c.all.sim.bendStiffness, 0.0f, 0.9f, "Global bend stiffness.");
+    Percent("Swing", c.all.sim.inertia, 0.0f, 1.0f, "Global inertia.");
+    Slide("How fast the swing calms", c.all.sim.damping, 0.4f, 10.0f, "%.1f", "Global damping.");
+    Check("Follow the shape of the armour", c.all.bodyShell, "Global TorsoShell collision.");
+    Check("Steady shoulders", c.all.sim.steadyShoulders, "Global steady shoulders.");
+    Check("Close holes in capes", c.all.closeCapeHoles, "Joins split seams and fills small holes. Leave off for capes torn on purpose.");
+    SyncGlobal(c);
+    SaveNote();
+}
+
+void DrawTop() {
+    constexpr const char* kTabs[] = {"Cape Studio", "NPCs & performance", "Advanced"};
+    s.tab = std::clamp(s.tab, 0, 2);
+    g.alignText();
+    Text("Dynamic Cloaks");
+    g.sameLine(0.0f, Em());
+    for (int i = 0; i < 3; ++i) {
+        if (i) Next();
+        if (Lit(std::string(kTabs[i]) + "##tab", s.tab == i)) s.tab = i;
+    }
+    const float w = Width();
+    g.sameLine(w - WidthOf("Close") - WidthOf("On") - RowHeight() * 2.1f, -1.0f);
+    Check("On##master", s.edit.enabled, kOffTip);
+    Next();
+    if (Button("Close##window", "Back to the list of mods.")) s.window = false;
+}
+
+void PageCapes() {
+    int tab = 0;
+    {
+        std::lock_guard lk(g_mx);
+        SaveIfDue();
+        if (!s.window || !g.wide) { DrawPlain(); return; }
+        Quiet("Dynamic Cloaks has a window of its own.");
+
+        ImVec2 at, size;
+        const auto* view = static_cast<const char*>(g.viewport());
+        std::memcpy(&at, view + 8, sizeof(at));
+        std::memcpy(&size, view + 16, sizeof(size));
+
+        g.nextPos(at, 0, {});
+        g.nextSize(size, 0);
+        g.backAlpha(0.96f);
+        s.scale = 1.0f;
+        g.begin("Dynamic Cloaks##capes", nullptr, 1 | 2 | 4 | 8 | 16 | 32 | 256);
+        g.fontScale(1.0f);
+        s.scale = std::clamp(size.x / (g.fontSize() * 100.0f), 0.55f, 1.15f);
+        g.fontScale(s.scale);
+        DrawTop();
+        Gap();
+        tab = s.window ? s.tab : 0;
+        if (tab == 0) DrawCapes();
+        else s.wheelReady = false;
+    }
+    if (tab > 0) {
+        if (g.beginChild("tab", ImVec2{}, 1, 0)) kPages[tab].render();
+        g.endChild();
+    }
+    g.end();
+}
+
+void ResetNpcs(Config& c, const Config& d) {
+    c.player = d.player;
+    c.npcs = d.npcs;
+    c.maxNPCs = d.maxNPCs;
+    c.npcDistance = d.npcDistance;
+    c.npcFullRate = d.npcFullRate;
+    c.pauseOffscreenNPCs = d.pauseOffscreenNPCs;
+}
+
+void PageNpcs() {
+    std::lock_guard lk(g_mx);
+    Begin();
+    Config& c = s.edit;
+    Only on(c.enabled, kNeedsOn);
+
+    Title("Whose capes the mod moves");
+    Check("Mine", c.player, "Off: your own cape uses its own physics.");
+    Check("NPCs'", c.npcs, "Off: NPCs' capes use their own physics.");
+    {
+        Only npcs(c.npcs, "Needs \"NPCs'\".");
+        Title("NPCs (experimental)");
+        Count("NPCs at once, at most", c.maxNPCs, 0, 32, "The nearest ones are used. Fewer is faster.");
+        Slide("Up to this distance", c.npcDistance, 300.0f, 3500.0f, "%.0f m", "Capes of NPCs further away use their own physics.", kCm / 100.0f);
+        Count("NPCs at full smoothness", c.npcFullRate, 0, 16, "The nearest NPCs' capes move every frame, the others every second frame. Fewer is faster.");
+        Check("Pause capes out of view", c.pauseOffscreenNPCs, "Capes of NPCs you cannot see keep their shape until you look at them.");
+    }
+
+    Title("Cost now");
+    Text(std::format("{:.2f} ms of each frame, {} capes on {} people", s.stats.mainMs, s.stats.cloaks, s.stats.actors));
+    Tip("At 60 fps a frame has 16.7 ms.");
+    if (Frozen()) Quiet("The game is paused. These are the last numbers.");
+    ResetRow(4, &ResetNpcs);
+}
+
+void ResetAdvanced(Config& c, const Config& d) {
+    c.takeOverSMP = d.takeOverSMP;
+    c.takeOverStatic = d.takeOverStatic;
+    c.builtInCapes = d.builtInCapes;
+    c.sim.substeps = d.sim.substeps;
+    c.sim.iterations = d.sim.iterations;
+    c.async = d.async;
+    c.npcSolverThread = d.npcSolverThread;
+    c.playerSolverThread = d.playerSolverThread;
+    c.asyncAttach = d.asyncAttach;
+    c.liveNormals = d.liveNormals;
+    c.motionVectors = d.motionVectors;
+    c.loadGuard = d.loadGuard;
+    c.oneCloakAtATime = d.oneCloakAtATime;
+    c.preview = d.preview;
+}
+
+void PageAdvanced() {
+    std::lock_guard lk(g_mx);
+    Begin();
+    Config& c = s.edit;
+    {
+        Only on(c.enabled, kNeedsOn);
+        Title("Kinds of capes the mod moves");
+        Check("Capes with their own physics (SMP)", c.takeOverSMP, "Off: they stay with FSMP.");
+        Check("Capes without physics", c.takeOverStatic, "Off: they stay stiff.");
+        Check("Capes that are part of an armour", c.builtInCapes, "For example the Imperial officer's.");
+        Quiet("Always moved, by name: " + (c.includeItemsRaw.empty() ? std::string("none") : c.includeItemsRaw));
+        Tip("Parts of item names, set with sIncludeItems in DynamicCloaks.ini.");
+        std::string gone;
+        for (const auto& word : c.excludeItems) {
+            if (g.alignText) g.alignText();
+            Text(std::format("Never moved: names with \"{}\"", word));
+            Tip("sExcludeItems in DynamicCloaks.ini.");
+            Next();
+            if (Button("Remove##name" + word, "Takes it off the list.")) gone = word;
+        }
+        if (!gone.empty()) {
+            RemoveExcludedName(c, gone);
+            Changed(true);
+            AskLists();
+        }
+        Check("One cape at a time", c.oneCloakAtATime,
+              "Putting on a cape takes off a fur cloak on the shoulders, and the other way round. Both stay in your inventory. "
+              "Only for you, not for NPCs.");
+
+        Title("Accuracy");
+        Count("Steps per frame, at most", c.sim.substeps, 6, 16,
+              std::format("Below {} fps capes move in slow motion. More steps lower that limit and cost more time.",
+                          int(std::ceil(300.0f / float(std::max(c.sim.substeps, 1))))));
+        Count("Passes per step", c.sim.iterations, 1, 4, "More: less stretching and clipping, more time.");
+
+        Title("Threads");
+        Check("Calculate in the background", c.async, "Off: everything runs on the game's main thread.");
+        {
+            Only async(c.async, "Needs \"Calculate in the background\".");
+            Check("NPCs' capes in the background", c.npcSolverThread, "Shown one frame later. Off: on the game's main thread.");
+            Check("My cape in the background", c.playerSolverThread, "Takes the cost off the game's main thread, but my cape is shown one frame later.");
+        }
+        Check("Prepare new capes in the background", c.asyncAttach, "Off: putting on a cape can stutter.");
+
+        Title("Picture (experimental)");
+        Check("Shade folds as they move", c.liveNormals, "Off: light on the cape does not follow its folds. Faster.");
+        Check("Preview in this menu", c.preview, "The moving picture on the Capes page. Off: the page opens faster.");
+        Check("Motion vectors", c.motionVectors, "For TAA, DLSS and frame generation. Off: they show the cape a frame behind.");
+    }
+
+    Title("Game crash");
+    Check("Stop a crash when people load", c.loadGuard,
+          "The game can crash when someone loads in gear with bones their skeleton lacks, for example SMP capes without XP32 Maximum Skeleton. Works for all gear. Takes effect after a restart.");
+
+    Title("State");
+    const auto& v = s.stats;
+    if (Frozen()) Quiet("The game is paused. These are the last numbers.");
+    Text(std::format("People: {}   Capes: {}   Paused out of view: {}", v.actors, v.cloaks, v.paused));
+    Text(std::format("Main thread: {:.2f} ms   Cloth: {:.2f} ms", v.mainMs, v.stepMs));
+    Text(std::format("Armour shape: {}   Things on the back: {}   Points under them: {}", v.shellState, v.playerOuterGear, v.playerSandwiched));
+    Text(std::format("Wind: {:.0f}   Wet: {:.0f}%   Open sky: {:.0f}%   Fire: {:.0f}%", v.windSpeed, v.playerWetness * 100.0f,
+                     v.skyExposure * 100.0f, v.fireHeat * 100.0f));
+    Wrapped("Drawing: " + (v.renderStatus.empty() ? std::string("not started") : v.renderStatus));
+    Wrapped("Motion vectors: " + (s.game.motionVectors ? s.game.motionVectors() : std::string("not known")));
+
+    Wrapped("Crash guard: " + (s.game.loadGuard ? s.game.loadGuard() : std::string("not known")));
+
+    Title("Settings file");
+    Wrapped("Data\\SKSE\\Plugins\\DynamicCloaks.ini");
+    if (Button("Read the file again", "After you changed it outside the game.")) {
+        Config fresh;
+        const bool found = LoadConfig(fresh);
+        if (found) {
+            s.edit = std::move(fresh);
+            s.drafts.clear();
+            ++s.rev;
+            Changed();
+            s.unsaved = false;
+            s.savedOnce = s.saveFailed = false;
+        }
+        s.fileNote = found ? "Read." : "The file was not found. Nothing changed.";
+    }
+    if (!s.fileNote.empty()) {
+        Next();
+        Text(s.fileNote);
+    }
+    ResetRow(5, &ResetAdvanced);
+}
+
+}
+
+const Page kPages[3] = {
+    {"Dynamic Cloaks/Cape Studio", &PageCapes},
+    {"Dynamic Cloaks/NPCs & performance", &PageNpcs},
+    {"Dynamic Cloaks/Advanced", &PageAdvanced},
+};
+
+bool LoadApi(FindExport find) {
+    const auto get = [&](auto& fn, const char* name) {
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(find(name));
+        return fn != nullptr;
+    };
+    g = Api{};
+    get(g.sliderInt, "igSliderInt");
+    get(g.radio, "igRadioButton_Bool");
+    get(g.input, "igInputTextWithHint");
+    get(g.textWrapped, "igTextWrapped");
+    get(g.tooltip, "igSetTooltip");
+    get(g.hovered, "igIsItemHovered");
+    get(g.beginDisabled, "igBeginDisabled");
+    get(g.endDisabled, "igEndDisabled");
+    get(g.header, "igCollapsingHeader_TreeNodeFlags");
+    get(g.pushColor, "igPushStyleColor_Vec4");
+    get(g.popColor, "igPopStyleColor");
+    get(g.nextWidth, "igSetNextItemWidth");
+    get(g.alignText, "igAlignTextToFramePadding");
+    get(g.spacing, "igSpacing");
+    get(g.available, "igGetContentRegionAvail");
+    get(g.textSize, "igCalcTextSize");
+    get(g.frameHeight, "igGetFrameHeight");
+    bool wide = true;
+    const auto need = [&](auto& fn, const char* name) { wide &= get(fn, name); };
+    need(g.begin, "igBegin");
+    need(g.end, "igEnd");
+    need(g.nextPos, "igSetNextWindowPos");
+    need(g.nextSize, "igSetNextWindowSize");
+    need(g.backAlpha, "igSetNextWindowBgAlpha");
+    need(g.fontScale, "igSetWindowFontScale");
+    need(g.fontSize, "igGetFontSize");
+    need(g.viewport, "igGetMainViewport");
+    need(g.beginChild, "igBeginChild_Str");
+    need(g.endChild, "igEndChild");
+    need(g.setScroll, "igSetScrollY_Float");
+    need(g.scroll, "igGetScrollY");
+    need(g.draw, "igGetWindowDrawList");
+    need(g.image, "ImDrawList_AddImage");
+    need(g.drawText, "ImDrawList_AddText_Vec2");
+    need(g.fill, "ImDrawList_AddRectFilled");
+    need(g.outline, "ImDrawList_AddRect");
+    need(g.triangle, "ImDrawList_AddTriangleFilled");
+    need(g.clip, "ImDrawList_PushClipRect");
+    need(g.unclip, "ImDrawList_PopClipRect");
+    need(g.area, "igInvisibleButton");
+    need(g.active, "igIsItemActive");
+    need(g.anyActive, "igIsAnyItemActive");
+    need(g.dragDelta, "igGetMouseDragDelta");
+    need(g.dragReset, "igResetMouseDragDelta");
+    need(g.openPopup, "igOpenPopup_Str");
+    need(g.beginPopup, "igBeginPopup");
+    need(g.endPopup, "igEndPopup");
+    need(g.closePopup, "igCloseCurrentPopup");
+    need(g.number, "igInputFloat");
+    need(g.doubleClick, "igIsMouseDoubleClicked_Nil");
+    need(g.selectable, "igSelectable_Bool");
+    need(g.dummy, "igDummy");
+    need(g.setPos, "igSetCursorScreenPos");
+    need(g.pos, "igGetCursorScreenPos");
+    const char* (*colorName)(int) = nullptr;
+    need(colorName, "igGetStyleColorName");
+    g.wide = wide && g.input && g.hovered && g.tooltip && g.available && g.textSize && g.frameHeight && g.pushColor && g.popColor &&
+             g.nextWidth && g.alignText && g.beginDisabled && g.endDisabled && g.textWrapped;
+    if (g.wide) {
+        for (int i = 0; i < 40; ++i) {
+            const std::string_view name = colorName(i);
+            if (name == "Button") g.button_ = i;
+            else if (name == "ButtonHovered") g.buttonHot = i;
+            else if (name == "ButtonActive") g.buttonDown = i;
+            else if (name == "Unknown") break;
+        }
+        g.wide = g.button_ >= 0 && g.buttonHot >= 0 && g.buttonDown >= 0;
+    }
+    bool ok = get(g.slider, "igSliderFloat");
+    ok &= get(g.checkbox, "igCheckbox");
+    ok &= get(g.button, "igButton");
+    ok &= get(g.text, "igTextUnformatted");
+    ok &= get(g.separatorText, "igSeparatorText");
+    ok &= get(g.sameLine, "igSameLine");
+    return ok;
+}
+
+void Init(const Config& cfg, const Game& game) {
+    std::lock_guard lk(g_mx);
+    s.edit = cfg;
+    s.game = game;
+    s.drafts.clear();
+    ++s.rev;
+}
+
+void UseRules(const Config& cfg) {
+    std::lock_guard lk(g_mx);
+    s.edit = cfg;
+    ++s.rev;
+    Save();
+}
+
+Config Edited() {
+    std::lock_guard lk(g_mx);
+    return WithDrafts();
+}
+
+void SetWorn(Worn worn) {
+    std::lock_guard lk(g_mx);
+    for (const auto& c : worn.capes)
+        if (!c.item.key.empty()) s.seen[c.item.key] = c.item.name;
+    if (worn.hasArmour && !worn.armour.key.empty()) s.seen[worn.armour.key] = worn.armour.name;
+    std::vector<Item> builtIn;
+    for (const auto& c : worn.capes) {
+        if (!c.builtIn) continue;
+        auto item = c.item;
+        item.builtIn = true;
+        item.name = CapeName(c);
+        builtIn.push_back(std::move(item));
+    }
+    if (builtIn.size() != s.builtIn.size() || (!builtIn.empty() && builtIn[0].id != s.builtIn[0].id)) {
+        s.builtIn = std::move(builtIn);
+        ++s.rev;
+    }
+    s.worn = std::move(worn);
+    s.worn.known = true;
+    s.readingWorn = false;
+    if (!s.picked) PickWorn();
+}
+
+void SetLists(Lists lists, std::string problem) {
+    std::lock_guard lk(g_mx);
+    s.lists = std::move(lists);
+    s.byKey.clear();
+    for (const bool variant : {false, true})
+        for (const auto* list : {&s.lists.capes, &s.lists.armours})
+            for (const auto& item : *list)
+                if (item.variant == variant) s.byKey.emplace(item.key, &item);
+    ++s.rev;
+    s.listsNote = std::move(problem);
+    s.readingLists = false;
+}
+
+void SetWearResult(std::string text) {
+    std::lock_guard lk(g_mx);
+    s.wearNote = std::move(text);
+    s.note.clear();
+    s.wearing = false;
+    s.wornAsked = {};
+}
+
+void SetStats(const LiveStats& stats) {
+    std::lock_guard lk(g_mx);
+    s.stats = stats;
+}
+
+bool Poll(Config& out) {
+    std::lock_guard lk(g_mx);
+    s.lastTick = Clock::now();
+    SaveIfDue();
+    if (!s.changed) return false;
+    out = WithDrafts();
+    s.changed = false;
+    return true;
+}
+
+void Closed() {
+    std::lock_guard lk(g_mx);
+    s.window = false;
+    s.wheelReady = false;
+    s.held = -1;
+    if (s.unsaved) Save();
+    if (s.dragging) s.changed = true;
+    s.dragging = false;
+    if (!s.shown.empty()) preview::Close();
+    s.shown.clear();
+}
+
+}

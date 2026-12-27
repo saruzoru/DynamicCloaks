@@ -132,8 +132,8 @@ void EndStagingRead(void* token) {
 }
 
 const dc::vbq::UploadFn& UploadOp() {
-    static const dc::vbq::UploadFn fn = [](void* target, const std::uint8_t* bytes, std::uint32_t size) {
-        return UploadFullBuffer(target, bytes, size);
+    static const dc::vbq::UploadFn fn = [](void* target, const std::uint8_t* bytes, std::uint32_t size, std::uint32_t offset) {
+        return UploadFullBuffer(target, bytes, size, offset);
     };
     return fn;
 }
@@ -188,26 +188,38 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT syncInterval,
     return orig ? orig(self, syncInterval, flags) : S_OK;
 }
 
+std::uintptr_t FindCapePass(std::uintptr_t fn,std::uintptr_t& target) {
+    std::uint8_t b[0x420]{};
+    if (!fn || !SafeRead(fn,b,sizeof(b))) return 0;
+    std::uintptr_t found=0;
+    for (std::size_t i=0;i+20<=sizeof(b);++i) {
+        if (b[i]!=0xC7 || b[i+1]!=0x05 || b[i+6]!=11 || b[i+7] || b[i+8] || b[i+9]) continue;
+        auto j=i+10;
+        if (b[j]==0x41) ++j;
+        if (b[j]!=0x8B || (b[j+1]&0xF8)!=0xD0) continue;
+        j+=2;
+        if ((b[j]&0xFE)!=0x48 || b[j+1]!=0x8B || (b[j+2]&0xF8)!=0xC8) continue;
+        j+=3;
+        if (j+5>sizeof(b) || b[j]!=0xE8) continue;
+        std::int32_t rel=0;
+        std::memcpy(&rel,b+j+1,sizeof(rel));
+        const auto p=fn+j+5+std::intptr_t(rel);
+        if (!IsExecutable(reinterpret_cast<void*>(p)) || found) return 0;
+        target=p;
+        found=fn+j;
+    }
+    return found;
+}
+
 bool InstallCallSiteHook(std::string& why) {
-    const auto ver = REL::Module::get().version();
-    if (ver.major() == 1 && ver.minor() >= 7) {
-        why = "1.7.x call-site offset unverified";
-        return false;
-    }
-    const std::uintptr_t fnAddr = REL::RelocationID(99938, 106583).address();
-    if (!fnAddr) {
-        why = "address lookup failed";
-        return false;
-    }
-    const std::uintptr_t callSite = fnAddr + (REL::Module::IsSE() ? 0x319u : 0x308u);
-    std::uint8_t op = 0;
-    std::int32_t disp = 0;
-    if (!SafeRead(callSite, &op, 1) || op != 0xE8 || !SafeRead(callSite + 1, &disp, 4)) {
-        why = std::format("unexpected opcode 0x{:02X} at call site", op);
+    const std::uintptr_t fnAddr = RELOCATION_ID(99938, 106583).address();
+    std::uintptr_t target=0;
+    const auto callSite=FindCapePass(fnAddr,target);
+    if (!callSite) {
+        why="the blended decal call was missing or ambiguous";
         return false;
     }
 
-    const std::uintptr_t target = callSite + 5 + static_cast<std::uintptr_t>(static_cast<std::intptr_t>(disp));
     g_origAccum.store(reinterpret_cast<AccumFn>(target), std::memory_order_release);
     auto& tramp = SKSE::GetTrampoline();
     const std::uintptr_t prev = tramp.write_call<5>(callSite, reinterpret_cast<std::uintptr_t>(&HookedBlendedDecals));
@@ -337,9 +349,14 @@ bool OnRenderThread() {
     return rtid != 0 && rtid == ::GetCurrentThreadId();
 }
 
-bool UploadFullBuffer(void* target, const std::uint8_t* bytes, std::uint32_t size) {
+bool UploadFullBuffer(void* target, const std::uint8_t* bytes, std::uint32_t size, std::uint32_t offset) {
     auto* ctx = GetD3D();
     if (!ctx || !target || !bytes || !size) return false;
+    if (offset) {
+        const D3D11_BOX part{offset, 0, 0, offset + size, 1, 1};
+        ctx->UpdateSubresource(static_cast<ID3D11Buffer*>(target), 0, &part, bytes, 0, 0);
+        return true;
+    }
     ctx->UpdateSubresource(static_cast<ID3D11Buffer*>(target), 0, nullptr, bytes, 0, 0);
     dcp::mvg::NoteUpload(target, bytes, size);
     return true;

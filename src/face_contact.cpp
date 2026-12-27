@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 #include "face_contact.h"
+#include "gear_fit.h"
 #include "manual_fit.h"
 #include "cloak_face_contact.h"
 #include <array>
@@ -10,8 +11,91 @@
 #include <unordered_map>
 
 namespace dc {
+void ArmourRuns::cut(const ArmourSurface& src) {
+    const auto& points=src.points;
+    const auto faces=src.indices.size()/3;
+    face.assign(faces,0);
+    order.clear(); begin.clear(); corners.clear(); spots.clear(); all.clear();
+    std::vector<V3> mid(faces);
+    std::vector<unsigned> bone(faces);
+    for (unsigned f=0;f<faces;++f) {
+        const auto* t=src.indices.data()+3*f;
+        if (t[0]>=points.size() || t[1]>=points.size() || t[2]>=points.size()) continue;
+        const V3 a=points[t[0]].skin,b=points[t[1]].skin,c=points[t[2]].skin;
+        if (const V3 q=(a+b+c)/3.f; finite(q)) mid[f]=q;
+        const auto& s=points[t[0]].weights;
+        bone[f]=s.bone[std::max_element(s.w,s.w+4)-s.w];
+        const float x[3]={std::abs(a.x),std::abs(b.x),std::abs(c.x)};
+        if (x[0]>19.f && x[1]>19.f && x[2]>19.f) face[f]|=kBeside;
+        if (x[0]>14.f || x[1]>14.f || x[2]>14.f) face[f]|=kLimb;
+        order.push_back(f);
+    }
+    std::stable_sort(order.begin(),order.end(),[&](unsigned a,unsigned b) { return bone[a]<bone[b]; });
+    auto halve=[&](auto& self,unsigned from,unsigned to)->void {
+        if (to-from<=size) { begin.push_back(from); return; }
+        V3 lo=mid[order[from]],hi=lo;
+        for (unsigned k=from;k<to;++k) { lo=vmin(lo,mid[order[k]]); hi=vmax(hi,mid[order[k]]); }
+        const V3 side=hi-lo;
+        const auto axis=side.x>=side.y && side.x>=side.z ? &V3::x : side.y>=side.z ? &V3::y : &V3::z;
+        const unsigned half=from+((to-from)/2+size-1)/size*size;
+        std::nth_element(order.begin()+from,order.begin()+half,order.begin()+to,[&](unsigned a,unsigned b) { return mid[a].*axis<mid[b].*axis; });
+        self(self,from,half);
+        self(self,half,to);
+    };
+    for (unsigned from=0,to=0;from<order.size();from=to) {
+        while (to<order.size() && bone[order[to]]==bone[order[from]]) ++to;
+        halve(halve,from,to);
+    }
+    begin.push_back(unsigned(order.size()));
+    first.assign(1,0u);
+    for (size_t r=0;r+1<begin.size();++r) {
+        unsigned char shared=255;
+        for (unsigned k=begin[r];k<begin[r+1];++k) {
+            shared&=face[order[k]];
+            corners.insert(corners.end(),src.indices.begin()+3*order[k],src.indices.begin()+3*order[k]+3);
+        }
+        std::sort(corners.begin()+first.back(),corners.end());
+        corners.erase(std::unique(corners.begin()+first.back(),corners.end()),corners.end());
+        for (unsigned k=begin[r];k<begin[r+1];++k) {
+            Spot s{{},face[order[k]]};
+            for (int j=0;j<3;++j) s.at[j]=static_cast<unsigned char>(std::lower_bound(corners.begin()+first.back(),corners.end(),src.indices[3*order[k]+j])-corners.begin()-first.back());
+            spots.push_back(s);
+        }
+        first.push_back(unsigned(corners.size()));
+        all.push_back(shared);
+    }
+    auto bones=[&](unsigned v) {
+        std::array<std::uint16_t,4> b;
+        for (int k=0;k<4;++k) b[k]=points[v].weights.w[k]>0 ? points[v].weights.bone[k] : kNone;
+        return b;
+    };
+    vertices.resize(points.size());
+    for (unsigned v=0;v<vertices.size();++v) vertices[v]=v;
+    std::sort(vertices.begin(),vertices.end(),[&](unsigned a,unsigned b) { const auto x=bones(a),y=bones(b); return x==y ? a<b : x<y; });
+    hung.clear();
+    for (unsigned k=0;k<vertices.size();++k) if (const auto b=bones(vertices[k]); hung.empty() || hung.back().bone!=b) hung.push_back({b,k});
+    hung.push_back({{kNone,kNone,kNone,kNone},unsigned(vertices.size())});
+    place.clear(); share.clear();
+    if (points.size()>=kLarge) for (size_t j=0;j+1<hung.size();++j) {
+        const auto from=share.size();
+        bool whole=true;
+        for (unsigned k=hung[j].begin;k<hung[j+1].begin;++k) {
+            const auto& p=points[vertices[k]];
+            float w[4]{},sum=0;
+            int n=0;
+            for (int b=0;b<4;++b) if (p.weights.w[b]>0) { sum+=p.weights.w[b]; w[n++]=p.weights.w[b]; }
+            whole=whole && n==1 && sum==1.f;
+            place.push_back(_mm_set_ps(sum,p.skin.z,p.skin.y,p.skin.x));
+            share.push_back(_mm_loadu_ps(w));
+        }
+        if (whole) share.resize(from);
+        else hung[j].share=unsigned(from);
+    }
+}
+
 void ArmourSurface::findShoulderFeatures(const std::vector<V3>& bind) {
     tips[0].clear(); tips[1].clear(); hood=false;
+    runs.cut(*this);
 
     neighbours.assign(indices.size()/3,{~0u,~0u,~0u});
     std::unordered_map<std::uint64_t,unsigned> side;
@@ -37,6 +121,8 @@ void ArmourSurface::findShoulderFeatures(const std::vector<V3>& bind) {
             }
         }
     }
+    shoulder.clear();
+    for (auto& p:pad) p={};
     if (bind.size()!=points.size()) return;
     struct Fan { V3 axis{}; float longest=0; unsigned count=0, index=0; };
     std::unordered_map<std::uint64_t,Fan> fans;
@@ -45,6 +131,91 @@ void ArmourSurface::findShoulderFeatures(const std::vector<V3>& bind) {
         auto enc=[](float v){return std::uint64_t(std::lround(v*50.f)+4096);};
         return enc(q.x)|(enc(q.y)<<14)|(enc(q.z)<<28);
     };
+
+    shoulder.assign(bind.size(),0);
+    if (!bind.empty() && bind.size()<300000 && !indices.empty()) {
+        std::vector<unsigned> group(bind.size());
+        for (unsigned i=0;i<bind.size();++i) group[i]=i;
+        auto root=[&](unsigned i) {
+            while (group[i]!=i) { group[i]=group[group[i]]; i=group[i]; }
+            return i;
+        };
+        const auto join=[&](unsigned i,unsigned j) {
+            i=root(i); j=root(j);
+            if (i!=j) group[std::max(i,j)]=std::min(i,j);
+        };
+        struct Seam {
+            std::uint64_t position;
+            std::uintptr_t shape;
+            bool operator==(const Seam&) const = default;
+        };
+        struct Hash {
+            size_t operator()(const Seam& s) const { return std::hash<std::uint64_t>{}(s.position ^ (s.shape*0x9e3779b97f4a7c15ull)); }
+        };
+        std::unordered_map<Seam,unsigned,Hash> seams;
+        for (unsigned i=0;i<bind.size();++i) {
+            const auto q=bind[i];
+            if (!finite(q) || q.z<2 || q.z>44 || std::abs(q.x)>45 || std::abs(q.y)>30) continue;
+            const auto [it,fresh]=seams.try_emplace(Seam{key(q),points[i].shape},i);
+            if (!fresh) join(i,it->second);
+        }
+        for (std::size_t j=0;j+2<indices.size();j+=3) {
+            const auto a=indices[j],b=indices[j+1],c=indices[j+2];
+            if (a>=bind.size() || b>=bind.size() || c>=bind.size()) continue;
+            join(a,b); join(b,c);
+        }
+        struct Piece { V3 low{1e5f,1e5f,1e5f},high{-1e5f,-1e5f,-1e5f}; unsigned n=0; };
+        std::unordered_map<unsigned,Piece> parts;
+        for (unsigned i=0;i<bind.size();++i) {
+            const auto q=bind[i];
+            if (!finite(q)) continue;
+            auto& c=parts[root(i)];
+            c.low=vmin(q,c.low); c.high=vmax(q,c.high); ++c.n;
+        }
+        for (auto& [v,c]:parts) {
+            const float outer=std::max(-c.low.x,c.high.x),inner=std::max(c.low.x,-c.high.x);
+            if (c.n<12 || inner<1.2f || inner>20.f || outer<12.f || outer-inner<5.f ||
+                c.high.z<19.f || c.high.z-c.low.z<4.f || c.high.y-c.low.y<10.f ||
+                c.low.y>1.f || c.high.y<1.f || c.low.z<2.f || c.high.z>44.f || outer>45.f) continue;
+            const unsigned side=c.high.x>0;
+            auto& p=pad[side];
+            p.outer=std::max(p.outer,outer);
+            p.inner=std::min(p.inner,inner);
+            shoulder[v]=static_cast<unsigned char>(1+side);
+        }
+        for (unsigned i=0;i<bind.size();++i) shoulder[i]=shoulder[root(i)];
+
+        struct Crest {
+            float high=0.f,wide=0.f,front=0.f,rear=0.f;
+            unsigned count=0;
+        };
+        Crest crest[2]{};
+        for (const auto& q:bind) {
+            const unsigned side=q.x>0;
+            if (pad[side].outer || !finite(q)) continue;
+            const float x=std::abs(q.x);
+            if (x<17.5f || x>33.f || q.z<13.f || q.z>40.f || std::abs(q.y)>17.f) continue;
+            auto& c=crest[side];
+            c.high=std::max(c.high,q.z);
+            if (q.z>=16.f) c.wide=std::max(c.wide,x);
+            c.front=std::max(c.front,q.y);
+            c.rear=std::max(c.rear,-q.y);
+            ++c.count;
+        }
+        for (unsigned side=0;side<2;++side) {
+            const auto& c=crest[side];
+            if (c.count<8 || c.front<1.f || c.rear<1.f || c.front+c.rear<6.5f ||
+                (c.high<21.25f && c.wide<21.25f) || c.wide<18.f) continue;
+            pad[side]={std::clamp(c.wide*.54f,10.5f,14.f),c.wide};
+            for (unsigned i=0;i<bind.size();++i) {
+                const auto q=bind[i];
+                if ((q.x>0)==side && std::abs(q.x)>9.5f && std::abs(q.x)<36.f &&
+                    q.z>6.f && q.z<41.f && std::abs(q.y)<20.f)
+                    shoulder[i]=static_cast<unsigned char>(1+side);
+            }
+        }
+    }
+
     for (std::size_t i=0;i+2<indices.size();i+=3) {
         const auto* t=indices.data()+i;
         if (t[0]>=bind.size() || t[1]>=bind.size() || t[2]>=bind.size()) continue;
@@ -78,6 +249,8 @@ using face_contact::Triangle;
 constexpr V3 back{0,-1,0};
 
 constexpr float kBandReach = 13.f;
+constexpr float kLandSpeed = 60.f;
+constexpr float kHoodReach = 4.5f;
 constexpr float kGearGap = .9f;
 constexpr float kBandDrop = .25f;
 constexpr float kCollarEase = .15f, kCollarOut = .05f;
@@ -120,6 +293,9 @@ struct Prism {
 };
 
 inline __m128 xyz(V3 p) { return _mm_set_ps(0,p.z,p.y,p.x); }
+
+inline __m128 fetch(const V3& p) { return _mm_movelh_ps(_mm_loadl_pi(_mm_setzero_ps(),reinterpret_cast<const __m64*>(&p.x)),_mm_load_ss(&p.z)); }
+inline void put(V3& p,__m128 q) { _mm_storel_pi(reinterpret_cast<__m64*>(&p.x),q); _mm_store_ss(&p.z,_mm_movehl_ps(q,q)); }
 struct Box {
     __m128 low,high;
     Box(V3 a,V3 b):low(xyz(a)),high(xyz(b)) {}
@@ -246,6 +422,33 @@ struct SkinTransform {
         const auto xy=_mm_add_ps(_mm_mul_ps(x,_mm_set1_ps(p.x)),_mm_mul_ps(y,_mm_set1_ps(p.y)));
         return _mm_add_ps(_mm_add_ps(xy,_mm_mul_ps(z,_mm_set1_ps(p.z))),t);
     }
+    __m128 point(__m128 p) const {
+        const auto xy=_mm_add_ps(_mm_mul_ps(x,_mm_shuffle_ps(p,p,_MM_SHUFFLE(0,0,0,0))),_mm_mul_ps(y,_mm_shuffle_ps(p,p,_MM_SHUFFLE(1,1,1,1))));
+        return _mm_add_ps(_mm_add_ps(xy,_mm_mul_ps(z,_mm_shuffle_ps(p,p,_MM_SHUFFLE(2,2,2,2)))),t);
+    }
+};
+
+struct PinPose {
+    std::vector<SkinTransform> bones;
+    SkinTransform home;
+    void load(const FrameInput& in,const M34& inv) {
+        bones.resize(in.boneMats ? in.boneMatCount : 0);
+        for (size_t k=0;k<bones.size();++k) bones[k].load(in.boneMats[k]);
+        home.load(inv);
+    }
+
+    V3 at(const BoneSkin4& s,V3 bind,float& sum) const {
+        auto q=_mm_setzero_ps();
+        sum=0;
+        for (int k=0;k<4;++k) if (s.w[k]>0 && s.bone[k]<bones.size()) {
+            q=_mm_add_ps(q,_mm_mul_ps(home.point(bones[s.bone[k]].point(bind)),_mm_set1_ps(s.w[k])));
+            sum+=s.w[k];
+        }
+        q=_mm_div_ps(q,_mm_set1_ps(sum));
+        V3 r;
+        std::memcpy(&r,&q,sizeof(V3));
+        return r;
+    }
 };
 
 struct PeltGrid {
@@ -356,6 +559,68 @@ struct PeltGrid {
         _mm_storeu_ps(h,best);
         return std::min(18.f*scale,std::max(std::max(h[0],h[1]),std::max(h[2],h[3])));
     }
+
+    static void stamp(__m128 a,__m128 b,__m128 c,__m128 lo,__m128 hi,float* map) {
+        const auto span=_mm_add_ps(_mm_shuffle_ps(lo,hi,_MM_SHUFFLE(2,0,2,0)),_mm_set_ps(below,halfX,below,halfX));
+        if (_mm_movemask_ps(_mm_or_ps(_mm_cmplt_ps(span,_mm_set_ps(0,0,-1e30f,-1e30f)),_mm_cmpge_ps(span,_mm_set_ps(1e30f,1e30f,below+above,columns))))) return;
+        alignas(16) int at[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(at),_mm_cvttps_epi32(_mm_min_ps(_mm_max_ps(span,_mm_setzero_ps()),_mm_set_ps(below+above-1,columns-1,1e6f,1e6f))));
+        const int firstX=at[0],firstZ=at[1],lastX=at[2],lastZ=at[3];
+        const auto sign=_mm_set1_ps(-0.f);
+        const auto peak=_mm_xor_ps(_mm_shuffle_ps(lo,lo,_MM_SHUFFLE(1,1,1,1)),sign);
+        float* const top=map+firstZ*columns+firstX;
+        if (firstX==lastX && firstZ==lastZ) {
+            _mm_store_ss(top,_mm_max_ss(peak,_mm_load_ss(top)));
+            return;
+        }
+
+        if (lastX-firstX<4) {
+            auto tile=_mm_loadu_ps(top);
+            for (int row=1;row<=lastZ-firstZ;++row) tile=_mm_min_ps(tile,_mm_loadu_ps(top+row*columns));
+            if (!(_mm_movemask_ps(_mm_cmplt_ps(tile,peak))&((2<<(lastX-firstX))-1))) return;
+        }
+        const auto u=_mm_sub_ps(b,a),v=_mm_sub_ps(c,a),w=_mm_sub_ps(v,u);
+        const auto n=_mm_sub_ps(_mm_mul_ps(_mm_shuffle_ps(u,u,_MM_SHUFFLE(3,0,2,1)),_mm_shuffle_ps(v,v,_MM_SHUFFLE(3,1,0,2))),
+                                _mm_mul_ps(_mm_shuffle_ps(u,u,_MM_SHUFFLE(3,1,0,2)),_mm_shuffle_ps(v,v,_MM_SHUFFLE(3,0,2,1))));
+        const auto ny=_mm_shuffle_ps(n,n,_MM_SHUFFLE(1,1,1,1));
+        const float depth=_mm_cvtss_f32(ny);
+        const bool flat=!(std::abs(depth)>1e-5f);
+        const auto g=_mm_mul_ps(n,_mm_set1_ps(flat ? 0.f : 1.f/depth));
+
+        const auto uw=_mm_unpacklo_ps(u,w),vg=_mm_unpacklo_ps(v,g);
+        const auto across=_mm_movelh_ps(uw,vg),along=_mm_movelh_ps(_mm_unpackhi_ps(u,w),_mm_unpackhi_ps(v,g));
+        const auto lane3=_mm_castsi128_ps(_mm_set_epi32(-1,0,0,0));
+        const auto half=_mm_set1_ps(.5f);
+        auto bias=_mm_and_ps(lane3,_mm_xor_ps(_mm_shuffle_ps(a,a,_MM_SHUFFLE(1,1,1,1)),sign));
+        bias=_mm_add_ps(bias,_mm_mul_ps(_mm_andnot_ps(sign,across),half));
+        bias=_mm_add_ps(_mm_add_ps(bias,_mm_mul_ps(_mm_andnot_ps(sign,along),half)),_mm_set_ps(.001f,.0001f,.0001f,.0001f));
+        bias=_mm_add_ps(bias,_mm_and_ps(_mm_castsi128_ps(_mm_set_epi32(0,0,-1,0)),_mm_andnot_ps(sign,ny)));
+        if (flat) bias=_mm_or_ps(_mm_andnot_ps(lane3,bias),_mm_and_ps(lane3,peak));
+        bias=_mm_xor_ps(bias,_mm_andnot_ps(lane3,sign));
+
+        const auto turn=_mm_andnot_ps(lane3,_mm_xor_ps(_mm_and_ps(ny,sign),_mm_set_ps(0,-0.f,0,0)));
+        const auto lean=_mm_xor_ps(across,turn),rise=_mm_xor_ps(along,turn);
+        const auto slope=_mm_or_ps(_mm_andnot_ps(lane3,lean),_mm_and_ps(lane3,along));
+        const auto a0=_mm_shuffle_ps(rise,rise,_MM_SHUFFLE(0,0,0,0)),a1=_mm_shuffle_ps(rise,rise,_MM_SHUFFLE(1,1,1,1)),a2=_mm_shuffle_ps(rise,rise,_MM_SHUFFLE(2,2,2,2));
+        const auto gx=_mm_shuffle_ps(across,across,_MM_SHUFFLE(3,3,3,3));
+        const auto origin=_mm_sub_ps(_mm_set_ps(0,.5f-below,0,.5f-halfX),a);
+        const float dx=_mm_cvtss_f32(origin),dz=_mm_cvtss_f32(_mm_movehl_ps(origin,origin));
+        const auto start=_mm_add_ps(_mm_set1_ps(dx+firstX),_mm_set_ps(3,2,1,0)),last=_mm_set1_ps(dx+lastX+.25f);
+        for (int row=firstZ;row<=lastZ;++row) {
+            const auto intercept=_mm_add_ps(_mm_mul_ps(slope,_mm_set1_ps(row+dz)),bias);
+            const auto b0=_mm_shuffle_ps(intercept,intercept,0x00),b1=_mm_shuffle_ps(intercept,intercept,0x55);
+            const auto b2=_mm_shuffle_ps(intercept,intercept,0xaa),level=_mm_shuffle_ps(intercept,intercept,0xff);
+            auto rx=start;
+            for (int col=firstX;col<=lastX;col+=4,rx=_mm_add_ps(rx,_mm_set1_ps(4.f))) {
+                auto* p=map+row*columns+col;
+                const auto old=_mm_loadu_ps(p);
+                auto ok=_mm_and_ps(_mm_cmple_ps(rx,last),_mm_cmpge_ps(_mm_mul_ps(rx,a0),b0));
+                ok=_mm_and_ps(ok,_mm_and_ps(_mm_cmpge_ps(_mm_mul_ps(rx,a1),b1),_mm_cmpge_ps(_mm_mul_ps(rx,a2),b2)));
+                const auto y=_mm_min_ps(peak,_mm_add_ps(level,_mm_mul_ps(rx,gx)));
+                _mm_storeu_ps(p,_mm_max_ps(old,_mm_or_ps(_mm_and_ps(ok,y),_mm_andnot_ps(ok,old))));
+            }
+        }
+    }
     void gather(const ArmourSurface& src,const std::vector<V3>& verts,const FaceContact& pass) {
         highSwing=false;
         rearMap.assign(columns*(below+above)+3,-1e6f);
@@ -410,6 +675,34 @@ struct PeltGrid {
         };
         layer(src.peltIndices,true);
         layer(src.skirtIndices,false);
+    }
+
+    static constexpr int tile=4, tilesX=columns/tile, tilesZ=(below+above)/tile;
+    template<class F> static bool eachTile(float x0,float x1,float z0,float z1,F visit) {
+        x0+=halfX; x1+=halfX; z0+=below; z1+=below;
+        if (!(x1>=0 && x0<columns && z1>=0 && z0<below+above)) return true;
+        const int firstX=int(std::max(0.f,x0))/tile, lastX=std::min(columns-1,int(std::min(x1,1e6f)))/tile;
+        const int firstZ=int(std::max(0.f,z0))/tile, lastZ=std::min(below+above-1,int(std::min(z1,1e6f)))/tile;
+        for (int z=firstZ;z<=lastZ;++z) for (int x=firstX;x<=lastX;++x) if (!visit(size_t(z*tilesX+x))) return false;
+        return true;
+    }
+
+    static bool hidden(const float* map,float x0,float x1,float z0,float z1,float peak) {
+        x0+=halfX; x1+=halfX; z0+=below; z1+=below;
+        if (!(x1-x0<1e4f && z1-z0<1e4f)) return false;
+        if (x1<0 || x0>=columns || z1<0 || z0>=below+above) return true;
+        const int firstX=int(std::max(0.f,x0)), lastX=std::min(columns-1,int(x1));
+        const int firstZ=int(std::max(0.f,z0)), lastZ=std::min(below+above-1,int(z1));
+        const auto bound=_mm_set1_ps(peak);
+        const int tail=(2<<((lastX-firstX)&3))-1;
+        for (int row=firstZ;row<=lastZ;++row) {
+            const float* p=map+row*columns;
+            int col=firstX;
+            for (;col+4<=lastX;col+=4)
+                if (_mm_movemask_ps(_mm_cmplt_ps(_mm_loadu_ps(p+col),bound))) return false;
+            if (_mm_movemask_ps(_mm_cmplt_ps(_mm_loadu_ps(p+col),bound))&tail) return false;
+        }
+        return true;
     }
     static float shift(float delta,float scale,float limit=24.f) {
         if (!(delta>0) || delta>limit*scale) return 0;
@@ -556,18 +849,89 @@ struct Grid {
     PeltGrid pelts;
     std::vector<M3> unskin;
     std::vector<float> request, target, sum, count, front, rear, top, layerRear, frontFloor;
+    std::vector<float> flank, fitFrom;
+    struct Ask { float push=0; unsigned char way=0,pass=0; bool upper=false,deep=false; };
+    std::vector<Ask> asks;
+    std::vector<V3> passFrom;
+    std::vector<unsigned char> passMoved,passMark;
     std::vector<V3> direction;
     std::vector<Face> faces;
     std::vector<unsigned> cuts;
     std::vector<unsigned char> mark;
-    std::vector<unsigned> neckCode;
+    std::vector<unsigned char> neckCode;
     std::vector<V3> verts;
     std::vector<M34> mats;
     std::vector<SkinTransform> skin;
-    std::vector<V3> fieldNodes;
+    PinPose pins;
+    std::vector<__m128> runLow,runHigh;
+    std::vector<unsigned char> runLoose;
+    struct Rib { unsigned i,j,k; bool open; };
+    std::vector<Rib> ribs;
+    std::vector<float> floors;
+    std::vector<unsigned char> steady;
+
+    void boxRuns(const ArmourRuns& runs) {
+        runLow.resize(runs.count()); runHigh.resize(runs.count()); runLoose.resize(runs.count());
+        for (size_t r=0;r<runs.count();++r) {
+            auto lo=_mm_set1_ps(1e30f),hi=_mm_set1_ps(-1e30f),odd=_mm_setzero_ps();
+            for (unsigned k=runs.first[r];k<runs.first[r+1];++k) {
+                const auto q=fetch(verts[runs.corners[k]]);
+                odd=_mm_or_ps(odd,_mm_cmpunord_ps(q,q));
+                lo=_mm_min_ps(q,lo);
+                hi=_mm_max_ps(q,hi);
+            }
+            runLow[r]=lo; runHigh[r]=hi;
+            V3 d;
+            const auto side=_mm_sub_ps(hi,lo);
+            std::memcpy(&d,&side,sizeof(V3));
+            runLoose[r]=_mm_movemask_ps(odd) || !(len2(d)<=1200.f);
+        }
+    }
+    std::vector<__m128> fieldNodes;
     std::vector<V3> cloth,adjusted,drawNormals,drawTangents,baseFit;
     std::vector<V3> before,own,turnFrom,turnTo;
+    std::vector<V3> hood,rideMove;
     std::vector<unsigned char> usable;
+    std::vector<V3> drapeFrom,sheetNormal,sheetMove;
+    std::vector<float> drapeRoom;
+
+    struct CrestRun { __m128 low,high; std::array<unsigned char,6> cells; bool out=false,ready=false; unsigned asked=0; };
+    struct alignas(16) CrestFour { float side[6][4]; };
+    struct CrestFace { V3 at,u,v; };
+    std::vector<CrestRun> crestRuns;
+    std::vector<CrestFour> crestBoxes;
+    std::vector<CrestFace> crestFaces;
+    std::vector<unsigned> crestStart,crestList;
+    std::vector<unsigned char> drapeTwin;
+    std::vector<std::uint64_t> liveEdges;
+    std::vector<unsigned> drapeNear;
+    std::vector<std::pair<unsigned,unsigned>> drapePairs;
+    std::vector<V3> drape,drapeDir;
+    std::vector<float> drapeNeed,drapeH,drapePin;
+
+    void wake(const FaceContact& pass,unsigned v) {
+        for (unsigned k=pass.edgeStart[v];k<pass.edgeStart[v+1];++k) liveEdges[pass.edgeAt[k]>>6]|=1ull<<(pass.edgeAt[k]&63);
+    }
+    template<class F> bool sweep(const FaceContact& pass,F visit) {
+        bool changed=false;
+        for (size_t w=0;w<liveEdges.size();++w) {
+            auto left=liveEdges[w];
+            liveEdges[w]=0;
+            while (left) {
+                const auto bit=std::countr_zero(left);
+                left&=left-1;
+                const size_t k=64*w+bit;
+                if (!visit(k)) continue;
+                changed=true;
+                wake(pass,pass.drawEdges[k].a);
+                wake(pass,pass.drawEdges[k].b);
+                const auto later=liveEdges[w]&(~1ull<<bit);
+                left|=later;
+                liveEdges[w]^=later;
+            }
+        }
+        return changed;
+    }
 
     static constexpr unsigned limit=55000+6*kMaxHipGear;
     void add(Triangle t, bool skirt=false, unsigned source=0) {
@@ -581,7 +945,20 @@ struct Grid {
         if (len2(cross(t.p[1]-t.p[0], t.p[2]-t.p[0])) < 1e-12f) return;
         faces.push_back({b,t,skirt,false,source});
     }
-    void fill(const FrameInput& in, const M34& inv, float padding,bool mapsOnly) {
+
+    template<int bones> void pose(const ArmourRuns& runs,const SkinTransform* const* bone,unsigned begin,unsigned end,const __m128* share) {
+        const auto enough=_mm_set1_ps(.95f),lost=_mm_set_ps(0,1e6f,0,0);
+        for (unsigned k=begin;k<end;++k) {
+            const auto at=runs.place[k],w=share[k-begin],sum=_mm_shuffle_ps(at,at,0xff);
+            auto q=_mm_add_ps(_mm_setzero_ps(),_mm_mul_ps(bone[0]->point(at),_mm_shuffle_ps(w,w,0x00)));
+            if constexpr (bones>1) q=_mm_add_ps(q,_mm_mul_ps(bone[1]->point(at),_mm_shuffle_ps(w,w,0x55)));
+            if constexpr (bones>2) q=_mm_add_ps(q,_mm_mul_ps(bone[2]->point(at),_mm_shuffle_ps(w,w,0xaa)));
+            if constexpr (bones>3) q=_mm_add_ps(q,_mm_mul_ps(bone[3]->point(at),_mm_shuffle_ps(w,w,0xff)));
+            const auto there=_mm_cmpgt_ps(sum,enough);
+            put(verts[runs.vertices[k]],_mm_or_ps(_mm_and_ps(there,_mm_div_ps(q,sum)),_mm_andnot_ps(there,lost)));
+        }
+    }
+    void fill(const FrameInput& in, const M34& inv, const FaceContact& pass, float padding,bool mapsOnly) {
         faces.clear();
         armour.words=skirts.words=0;
 
@@ -605,22 +982,38 @@ struct Grid {
         for (std::size_t i=0; i<skin.size(); ++i) skin[i].load(inv.mul(in.armourMats[i]));
         const auto& src=*in.armour;
         verts.resize(src.points.size());
-        for (std::size_t i=0; i<verts.size(); ++i) {
-            const auto& v=src.points[i];
-            auto q=_mm_setzero_ps();
-            float sum=0;
-            for(int k=0;k<4;++k) {
-                const auto w=v.weights.w[k];
-                auto b=v.weights.bone[k];
-                if (w>0 && b<skin.size()) {
-                    q=_mm_add_ps(q,_mm_mul_ps(skin[b].point(v.skin),_mm_set1_ps(w)));
+        const auto& runs=pass.runsOf(src);
+        for (std::size_t j=0; j+1<runs.hung.size(); ++j) {
+            const SkinTransform* bone[4];
+            int place[4],bones=0,missing=0;
+            for (int k=0;k<4;++k) if (const auto b=runs.hung[j].bone[k]; b!=ArmourRuns::kNone) {
+                if (b<skin.size()) { bone[bones]=&skin[b]; place[bones++]=k; }
+                else ++missing;
+            }
+            if (!runs.place.empty() && bones && !missing) {
+                const auto begin=runs.hung[j].begin,end=runs.hung[j+1].begin,share=runs.hung[j].share;
+                if (share==~0u) for (unsigned k=begin;k<end;++k) put(verts[runs.vertices[k]],_mm_add_ps(_mm_setzero_ps(),bone[0]->point(runs.place[k])));
+                else if (bones==1) pose<1>(runs,bone,begin,end,runs.share.data()+share);
+                else if (bones==2) pose<2>(runs,bone,begin,end,runs.share.data()+share);
+                else if (bones==3) pose<3>(runs,bone,begin,end,runs.share.data()+share);
+                else pose<4>(runs,bone,begin,end,runs.share.data()+share);
+                continue;
+            }
+            for (unsigned k=runs.hung[j].begin; k<runs.hung[j+1].begin; ++k) {
+                const auto i=runs.vertices[k];
+                const auto& v=src.points[i];
+                auto q=_mm_setzero_ps();
+                float sum=0;
+                for (int b=0;b<bones;++b) {
+                    const auto w=v.weights.w[place[b]];
+                    q=_mm_add_ps(q,_mm_mul_ps(bone[b]->point(v.skin),_mm_set1_ps(w)));
                     sum+=w;
                 }
+                if (sum>.95f) {
+                    if (sum!=1.f) q=_mm_div_ps(q,_mm_set1_ps(sum));
+                    std::memcpy(&verts[i],&q,sizeof(V3));
+                } else verts[i]={0,0,1e6f};
             }
-            if (sum>.95f) {
-                if (sum!=1.f) q=_mm_div_ps(q,_mm_set1_ps(sum));
-                std::memcpy(&verts[i],&q,sizeof(V3));
-            } else verts[i]={0,0,1e6f};
         }
         if (mapsOnly) return;
         auto insert=[&](const auto& ids,bool skirt) {
@@ -645,6 +1038,23 @@ V3 outward(V3 q) {
     return unitOr({q.x-std::clamp(q.x,-12.f,12.f),q.y-2.5f,std::max(0.f,q.z-14.f)},back);
 }
 
+void standing(const std::vector<V3>& now,const std::vector<V3>& then,std::vector<unsigned char>& still) {
+    const size_t n=std::min(now.size(),then.size());
+    still.assign(now.size(),0);
+    size_t i=0;
+    for (;i+4<=n;i+=4) {
+        auto square=[&](size_t k) { const auto d=_mm_sub_ps(_mm_loadu_ps(&now[i].x+k),_mm_loadu_ps(&then[i].x+k)); return _mm_mul_ps(d,d); };
+        const auto p=square(0),q=square(4),r=square(8);
+        const auto x=_mm_shuffle_ps(p,_mm_shuffle_ps(q,r,_MM_SHUFFLE(1,1,2,2)),_MM_SHUFFLE(2,0,3,0));
+        const auto y=_mm_shuffle_ps(_mm_shuffle_ps(p,q,_MM_SHUFFLE(0,0,1,1)),_mm_shuffle_ps(q,r,_MM_SHUFFLE(2,2,3,3)),_MM_SHUFFLE(2,0,2,0));
+        const auto z=_mm_shuffle_ps(_mm_shuffle_ps(p,q,_MM_SHUFFLE(1,1,2,2)),_mm_shuffle_ps(r,r,_MM_SHUFFLE(3,3,0,0)),_MM_SHUFFLE(2,0,2,0));
+        const auto near=_mm_and_si128(_mm_castps_si128(_mm_cmplt_ps(_mm_add_ps(_mm_add_ps(x,y),z),_mm_set1_ps(.0004f))),_mm_set1_epi32(1));
+        const auto four=_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(near,near),near));
+        std::memcpy(&still[i],&four,4);
+    }
+    for (;i<n;++i) still[i]=len2(now[i]-then[i])<.0004f;
+}
+
 bool posePins(Grid& grid, FaceContact& pass, const ClothMesh& mesh, const FrameInput& in, const M34& inv) {
     if (!pass.fitCollar || !in.armour || in.armour->indices.empty() || !in.hasShell || mesh.collarIndices.empty() ||
         !mesh.hasLiveSkin || !in.boneMats || !in.boneMatCount || mesh.proxySkin.size()!=pass.pos.size()) return false;
@@ -655,6 +1065,7 @@ bool posePins(Grid& grid, FaceContact& pass, const ClothMesh& mesh, const FrameI
     grid.unskin.resize(pass.pos.size());
     for (std::size_t i=0;i<pass.pos.size();++i) {
         const float fw=mesh.freeWeight[i];
+        if (!mesh.isCloth(i)) { pass.livePin[i]={0,0,1e6f}; continue; }
         if (fw>0 && (!in.shell || fw>=.6f || mesh.restPos[i].z<=5.f)) continue;
         const auto& sk=mesh.proxySkin[i];
         M34 pose{};
@@ -830,24 +1241,25 @@ bool settle(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in
 
 void joinField(Grid& g,const ClothMesh& mesh) {
     auto& nodes=g.fieldNodes;
-    nodes.assign(mesh.fieldNodes,V3{});
+    nodes.assign(mesh.fieldNodes,_mm_setzero_ps());
     for (size_t i=0;i<mesh.field.size();++i) {
         const auto& v=mesh.field[i];
         const auto d=g.adjusted[i]-v.rest;
-        if (!finite(d)) continue;
-        for(int k=0;k<8;++k) nodes[v.node[k]]+=d*v.deposit[k];
+        if (!finite(d) || (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+        for(int k=0;k<8;++k) nodes[v.node[k]]=_mm_add_ps(nodes[v.node[k]],_mm_mul_ps(xyz(d),_mm_set1_ps(v.deposit[k])));
     }
     for (size_t i=0;i<mesh.field.size();++i) {
         const auto& v=mesh.field[i];
-        auto q=v.rest;
-        for(int k=0;k<8;++k) q+=nodes[v.node[k]]*v.weight[k];
-        g.adjusted[i]=q;
+        if (!mesh.drawPart.empty() && mesh.drawPart[i]) continue;
+        auto q=xyz(v.rest);
+        for(int k=0;k<8;++k) q=_mm_add_ps(q,_mm_mul_ps(nodes[v.node[k]],_mm_set1_ps(v.weight[k])));
+        std::memcpy(&g.adjusted[i],&q,sizeof(V3));
     }
 }
 
 void shareContact(Grid& g,const ClothMesh& mesh,const std::vector<unsigned>& weld) {
     auto& nodes=g.fieldNodes;
-    nodes.assign(mesh.fieldNodes,V3{});
+    nodes.assign(mesh.fieldNodes,_mm_setzero_ps());
     for (size_t i=0;i<mesh.field.size();++i) {
         const auto j=weld[i];
         const V3 d{g.target[j],g.sum[j],g.count[j]};
@@ -855,21 +1267,69 @@ void shareContact(Grid& g,const ClothMesh& mesh,const std::vector<unsigned>& wel
         const auto& v=mesh.field[i];
         for(int k=0;k<8;++k) {
             auto& r=nodes[v.node[k]];
-            auto t=d*std::min(1.f,12.f*v.weight[k]);
-            r.x=std::max(r.x,t.x);
-            r.y=std::max(r.y,t.y);
-            r.z=std::max(r.z,t.z);
+            r=_mm_max_ps(_mm_mul_ps(xyz(d),_mm_set1_ps(std::min(1.f,12.f*v.weight[k]))),r);
         }
     }
     for (size_t i=0;i<mesh.field.size();++i) {
         const auto& v=mesh.field[i];
-        V3 d{};
-        for(int k=0;k<8;++k) d+=nodes[v.node[k]]*v.weight[k];
+        auto sum=_mm_setzero_ps();
+        for(int k=0;k<8;++k) sum=_mm_add_ps(sum,_mm_mul_ps(nodes[v.node[k]],_mm_set1_ps(v.weight[k])));
+        V3 d;
+        std::memcpy(&d,&sum,sizeof(V3));
         g.target[i]=d.x; g.sum[i]=d.y; g.count[i]=d.z;
     }
 }
 
-void limitDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
+constexpr float kSheet = .7f;
+void pairLayers(FaceContact& pass,const ClothMesh& mesh,const std::vector<unsigned>& weld,const std::vector<V3>& rest) {
+    const auto n=rest.size();
+    if (pass.pairOf==&mesh && pass.pairPoints==n) return;
+    pass.pairOf=&mesh;
+    pass.pairPoints=n;
+    pass.drawPairs.clear();
+    pass.drawSheet.clear();
+    std::vector<V3> nrm(n,V3{});
+    std::vector<unsigned> root(n);
+    for (unsigned i=0;i<n;++i) root[i]=i;
+    auto find=[&](unsigned i) { while (root[i]!=i) i=root[i]=root[root[i]]; return i; };
+    auto faces=[&](const auto& ids) {
+        for (size_t k=0;k+2<ids.size();k+=3) {
+            const unsigned a=weld[ids[k]],b=weld[ids[k+1]],c=weld[ids[k+2]];
+            const V3 f=cross(rest[b]-rest[a],rest[c]-rest[a]);
+            nrm[a]+=f; nrm[b]+=f; nrm[c]+=f;
+            root[find(a)]=find(b); root[find(b)]=find(c);
+        }
+    };
+    faces(mesh.collarIndices); faces(mesh.contactIndices);
+    constexpr float cell=5.f;
+    std::unordered_map<std::uint64_t,std::vector<unsigned>> grid;
+    auto key=[](int x,int y,int z) { return std::uint64_t(x+512)|(std::uint64_t(y+512)<<20)|(std::uint64_t(z+512)<<40); };
+    auto at=[&](float v) { return int(std::floor(v/cell)); };
+    for (unsigned i=0;i<n;++i)
+        if (weld[i]==i && len2(nrm[i])>0 && finite(rest[i]) && rest[i].z>-95.f && len2(rest[i])<10000.f && (mesh.drawPart.empty() || !mesh.drawPart[i]))
+            grid[key(at(rest[i].x),at(rest[i].y),at(rest[i].z))].push_back(i);
+    for (const auto& c:grid) for (const unsigned i:c.second) {
+        const V3 q=rest[i],ni=unitOr(nrm[i],back);
+        float near2=cell*cell;
+        unsigned other=~0u;
+        for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z) {
+            const auto f=grid.find(key(at(q.x)+x,at(q.y)+y,at(q.z)+z));
+            if (f==grid.end()) continue;
+            for (const unsigned j:f->second) {
+                const float d=len2(rest[j]-q);
+                if (j==i || d>=near2 || (find(i)==find(j) && dot(ni,unitOr(nrm[j],back))>-.3f)) continue;
+                near2=d; other=j;
+            }
+        }
+        if (other==~0u) continue;
+        pass.drawPairs.push_back({i,other});
+        const V3 no=unitOr(nrm[other],back),d=rest[other]-q;
+        const float gap=dot(d,no);
+        if (gap>0 && len2(d)<kSheet*kSheet && dot(ni,no)<-.5f && len2(d-no*gap)<kSheet*kSheet*.25f) pass.drawSheet.push_back({i,other,gap});
+    }
+}
+
+void prepareDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
     const auto& bind=mesh.shapes[0].verts;
     auto& weld=pass.drawWeld;
     auto& edges=pass.drawEdges;
@@ -889,6 +1349,7 @@ void limitDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
         for (auto [i,j]:mesh.layerSeams) weld[i]=weld[j];
         std::vector<V3> rest;
         mesh.reconstructShape(0,mesh.restPos,mesh.restNormal,rest,g.drawNormals,g.drawTangents);
+        pass.drawRest=rest;
         auto record=[&](const auto& ids) {
             for (size_t k=0;k+2<ids.size();k+=3) for (int j=0;j<3;++j) {
                 unsigned a=weld[ids[k+j]], b=weld[ids[k+(j+1)%3]];
@@ -906,25 +1367,402 @@ void limitDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
         edges.erase(std::unique(edges.begin(),edges.end(),[](const auto& a,const auto& b) {
             return a.a==b.a && a.b==b.b;
         }),edges.end());
+        pass.edgeStart.assign(bind.size()+1,0u);
+        for (const auto& e:edges) for (const auto v:{e.a,e.b}) ++pass.edgeStart[v+1];
+        for (size_t v=0;v<bind.size();++v) pass.edgeStart[v+1]+=pass.edgeStart[v];
+        pass.edgeAt.resize(edges.size()*2);
+        auto next=pass.edgeStart;
+        for (unsigned k=0;k<edges.size();++k) for (const auto v:{edges[k].a,edges[k].b}) pass.edgeAt[next[v]++]=k;
+        pass.drawLinks.resize(pass.edgeAt.size());
+        pass.linkSum.assign(bind.size(),0.f);
+        for (unsigned v=0;v<bind.size();++v) for (unsigned j=pass.edgeStart[v];j<pass.edgeStart[v+1];++j) {
+            const auto& e=edges[pass.edgeAt[j]];
+            pass.drawLinks[j]={e.a==v ? e.b : e.a,1.f/(.5f+e.restLen)};
+            pass.linkSum[v]+=pass.drawLinks[j].weight;
+        }
+        pairLayers(pass,mesh,weld,rest);
     }
+}
+
+constexpr float kFitForward=7.f, kFitBack=10.f;
+constexpr float kDrapeReach = 11.f;
+constexpr float kDrapeLow = 12.f;
+constexpr std::size_t kDrapeBudget = 1'500'000;
+constexpr float kDrapeThin = 4.5f;
+constexpr float kDrapeTip = 3.5f;
+constexpr float kDrapeGap = .7f;
+constexpr float kDrapeEvery = .024f;
+constexpr float kDrapeSlide = 5.f, kDrapeStick = .7f;
+constexpr float kDrapeUp = .04f, kDrapeDown = .16f;
+
+bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in,const M34& inv,
+                 const MaskPose& draw,float scale,float dt) {
+    const auto& binds=mesh.shapes[0].verts;
+    const auto n=binds.size();
+    g.drapeRoom.clear();
+    if (!in.armour || !in.hasShell || g.verts.empty() || !draw.rest || draw.rest->size()!=n || draw.weights.size()!=n ||
+        !in.boneMats || !in.boneMatCount || in.manualFit || draw.inner) { pass.drapeLift.clear(); return false; }
+    prepareDraw(g,pass,mesh);
+    const auto& weld=pass.drawWeld;
+    g.drape=g.cloth;
+    g.drapePin.assign(n,0.f);
+    g.drapeDir.assign(n,back);
+    for (size_t i=0;i<n;++i) {
+        auto& q=g.drape[i];
+        if (!mesh.drawPart.empty() && mesh.drawPart[i]) continue;
+
+        const float seam=binds[i].freeWeight<=0 ? 1.f : draw.wrapped ? clamp01(1.f-binds[i].freeWeight*2.5f) : 0.f;
+        if (seam>0) {
+            const V3 loose=q;
+            float sum;
+            const V3 a=g.pins.at(draw.weights[i],(*draw.rest)[i],sum);
+            if (sum<.95f || !finite(a)) continue;
+            q=a;
+
+            if (i<pass.drawRest.size() && finite(pass.drawRest[i])) {
+                const V3 off=q-pass.drawRest[i];
+                const float far=len(off),full=kDrapeSlide*scale;
+                if (far>full) q=pass.drawRest[i]+off*((full+(far-full)*kDrapeStick)/far);
+            }
+            if (seam<1.f && finite(loose)) q=loose+(q-loose)*seam;
+            g.drapePin[i]=clamp01((q.z-1.f)*.25f)*seam;
+        }
+
+        else if (binds[i].freeWeight<.4f && finite(q) && q.z<1e5f) g.drapePin[i]=clamp01((q.z-1.f)*.25f)*(1.f-binds[i].freeWeight*2.5f);
+        if (finite(q) && q.z<1e5f) g.drapeDir[i]=outward(q);
+    }
+    for (const auto& [a,b]:pass.drawPairs) if (g.drape[a].z<1e5f && g.drape[b].z<1e5f) g.drapeDir[a]=g.drapeDir[b]=unitOr(g.drapeDir[a]+g.drapeDir[b],back);
+    auto& lift=pass.drapeLift;
+    const bool fresh=lift.size()!=n || !(dt>0) || dt>=.08f;
+    if (fresh) lift.assign(n,0.f);
+
+    auto& h=pass.drapeWant;
+    pass.drapeAge+=dt;
+    bool due=fresh || h.size()!=n;
+    if (!due && pass.drapeAge>=kDrapeEvery) {
+        const size_t stride=1+g.verts.size()/512;
+        size_t k=0;
+        for (size_t i=0;i<g.verts.size() && !due;i+=stride,++k)
+            due=k>=pass.drapePose.size() || (std::max(g.verts[i].z,pass.drapePose[k].z)>-kDrapeLow-2.f && len2(g.verts[i]-pass.drapePose[k])>.0025f);
+    }
+    if (due) {
+    pass.drapeAge=0.f;
+    pass.drapePose.clear();
+    for (size_t i=0;i<g.verts.size();i+=1+g.verts.size()/512) pass.drapePose.push_back(g.verts[i]);
+
+    constexpr unsigned kRun=ArmourRuns::size;
+    const auto& runs=pass.runsOf(*in.armour);
+    if (pass.crestOf.lock()!=in.armour || pass.crestPoints!=g.verts.size() || pass.crestCount!=runs.count()) {
+        pass.crestOf=in.armour;
+        pass.crestPoints=g.verts.size();
+        pass.crestCount=runs.count();
+        pass.crestTris.clear();
+        pass.crestRuns.clear();
+        auto take=[&](const unsigned* t) {
+            if (pass.tuckUnder && t[0]<in.armour->shoulder.size() && in.armour->shoulder[t[0]]) return;
+            if (max3(g.verts[t[0]].z,g.verts[t[1]].z,g.verts[t[2]].z)>-kDrapeLow-12.f) pass.crestTris.push_back({t[0],t[1],t[2]});
+        };
+        auto close=[&](unsigned run) {
+            if (pass.crestTris.size()==pass.crestRuns.size()*kRun) return;
+            pass.crestRuns.push_back(run);
+            pass.crestTris.resize(pass.crestRuns.size()*kRun,{~0u,~0u,~0u});
+        };
+        for (unsigned r=0;r<runs.count();++r) {
+            for (unsigned k=runs.begin[r];k<runs.begin[r+1];++k) take(in.armour->indices.data()+3*runs.order[k]);
+            close(r);
+        }
+        const auto& ids=in.armour->peltIndices;
+        for (size_t i=0;i+2<ids.size();i+=3) {
+            if (ids[i]<g.verts.size() && ids[i+1]<g.verts.size() && ids[i+2]<g.verts.size()) take(ids.data()+i);
+            if (pass.crestTris.size()%kRun==0) close(~0u);
+        }
+        close(~0u);
+    }
+
+    constexpr int cx=23,cy=20,cz=19;
+    constexpr float cell=3.f;
+    auto cellOf=[&](V3 q,int* c) {
+        c[0]=std::clamp(int((q.x+34.f)/cell),0,cx-1); c[1]=std::clamp(int((q.y+30.f)/cell),0,cy-1); c[2]=std::clamp(int((q.z+kDrapeLow)/cell),0,cz-1);
+    };
+    auto outside=[](V3 lo,V3 hi) { return hi.x<-34.f || lo.x>34.f || hi.y<-30.f || lo.y>27.f || hi.z<-kDrapeLow || lo.z>44.f; };
+    auto each=[&](const Grid::CrestRun& r,auto fn) {
+        const auto& c=r.cells;
+        if (!r.out) for (int z=c[2];z<=c[5];++z) for (int y=c[1];y<=c[4];++y) for (int x=c[0];x<=c[3];++x) fn((z*cy+y)*cx+x);
+    };
+    auto& list=g.crestRuns;
+    list.assign(pass.crestRuns.size(),{});
+    g.crestBoxes.resize(list.size()*kRun/4);
+    g.crestFaces.resize(list.size()*kRun);
+    g.crestStart.assign(cx*cy*cz+1,0u);
+    for (size_t k=0;k<list.size();++k) {
+        auto& r=list[k];
+        if (const unsigned run=pass.crestRuns[k]; run!=~0u) { r.low=g.runLow[run]; r.high=g.runHigh[run]; }
+        else {
+            r.low=_mm_set1_ps(1e30f); r.high=_mm_set1_ps(-1e30f);
+            for (unsigned j=0;j<kRun;++j) for (const auto v:pass.crestTris[k*kRun+j]) if (v!=~0u) { r.low=_mm_min_ps(xyz(g.verts[v]),r.low); r.high=_mm_max_ps(xyz(g.verts[v]),r.high); }
+        }
+        V3 lo,hi;
+        std::memcpy(&lo,&r.low,sizeof(V3));
+        std::memcpy(&hi,&r.high,sizeof(V3));
+        r.out=outside(lo,hi);
+        int a[3],b[3];
+        if (r.out) continue;
+        cellOf(lo,a); cellOf(hi,b);
+        for (int j=0;j<3;++j) { r.cells[j]=static_cast<unsigned char>(a[j]); r.cells[j+3]=static_cast<unsigned char>(b[j]); }
+        each(r,[&](int c) { ++g.crestStart[c+1]; });
+    }
+    for (int c=0;c<cx*cy*cz;++c) g.crestStart[c+1]+=g.crestStart[c];
+    g.crestList.resize(g.crestStart.back());
+    for (unsigned k=0;k<list.size();++k) each(list[k],[&](int c) { g.crestList[g.crestStart[c]++]=k; });
+    for (int c=cx*cy*cz;c>0;--c) g.crestStart[c]=g.crestStart[c-1];
+    g.crestStart[0]=0;
+    auto makeReady=[&](size_t k) {
+        for (unsigned j=0;j<kRun;++j) {
+            V3 lo{1e30f,1e30f,1e30f},hi=lo*(-1.f);
+            if (const auto& t=pass.crestTris[k*kRun+j]; t[0]!=~0u) {
+                const V3 a=g.verts[t[0]],b=g.verts[t[1]],c=g.verts[t[2]];
+                const V3 from=vmin(a,vmin(b,c)),to=vmax(a,vmax(b,c));
+
+                if (finite(a) && finite(b) && finite(c) && len2(to-from)<1200.f && !outside(from,to)) { lo=from; hi=to; }
+                g.crestFaces[k*kRun+j]={a,b-a,c-a};
+            }
+            auto& side=g.crestBoxes[(k*kRun+j)/4].side;
+            const float w[6]={lo.x,lo.y,lo.z,hi.x,hi.y,hi.z};
+            for (int s=0;s<6;++s) side[s][j%4]=w[s];
+        }
+    };
+
+    std::size_t visits=0;
+    unsigned number=0;
+    const float whole=(kDrapeReach+kDrapeGap)*scale;
+    auto probe=[&](V3 q,V3 dir,float best) {
+        if (visits>kDrapeBudget) return best;
+        if (!(q.z>-kDrapeLow && q.z<40.f && std::abs(q.x)<34.f && std::abs(q.y)<30.f)) return best;
+        ++number;
+        const V3 a=q-dir*(kDrapeGap*scale),b=q+dir*(kDrapeReach*scale);
+        const V3 way=a-b;
+
+        constexpr float wider=.05f;
+        const float at0[3]={a.x,a.y,a.z},along[3]={dir.x,dir.y,dir.z};
+        alignas(16) float in0[4]={0,0,0,0},out0[4]={0,0,0,-whole},per0[4]={0,0,0,1.f};
+        alignas(16) std::uint32_t up0[4]={0,0,0,0};
+        int nearSide[3],farSide[3];
+        for (int k=0;k<3;++k) {
+            const float d=std::abs(along[k])>1e-6f ? along[k] : 1e-6f,w=d>0 ? wider : -wider;
+            per0[k]=1.f/d; in0[k]=at0[k]+w; out0[k]=at0[k]-w;
+            up0[k]=d>0 ? ~0u : 0u;
+            nearSide[k]=d>0 ? k : k+3; farSide[k]=d>0 ? k+3 : k;
+        }
+        const __m128 in1=_mm_load_ps(in0),out1=_mm_load_ps(out0),per1=_mm_load_ps(per0),up=_mm_load_ps(reinterpret_cast<const float*>(up0));
+        __m128 in4[3],out4[3],per4[3];
+        for (int k=0;k<3;++k) { in4[k]=_mm_set1_ps(in0[k]); out4[k]=_mm_set1_ps(out0[k]); per4[k]=_mm_set1_ps(per0[k]); }
+        const __m128 most=_mm_set1_ps(whole);
+        auto test=[&](const Grid::CrestFace& f) {
+            const V3 h=cross(dir,f.v),w=a-f.at;
+            const float det=dot(f.u,h);
+            if (std::abs(det)<1e-6f) return;
+            const float s=dot(w,h)/det;
+            if (s<0 || s>1) return;
+            const V3 c=cross(w,f.u);
+            const float r=dot(dir,c)/det;
+            if (r<0 || r+s>1) return;
+            const float d=dot(f.v,c)/det;
+            if (d>=0.f && d<=whole) best=std::max(best,d);
+        };
+        auto look=[&](unsigned k) {
+            auto& r=list[k];
+            if (r.asked==number) return;
+            r.asked=number;
+            auto enter=_mm_mul_ps(_mm_sub_ps(_mm_or_ps(_mm_and_ps(up,r.low),_mm_andnot_ps(up,r.high)),in1),per1);
+            auto leave=_mm_mul_ps(_mm_sub_ps(_mm_or_ps(_mm_and_ps(up,r.high),_mm_andnot_ps(up,r.low)),out1),per1);
+            enter=_mm_max_ps(enter,_mm_movehl_ps(enter,enter));
+            enter=_mm_max_ss(enter,_mm_shuffle_ps(enter,enter,1));
+            leave=_mm_min_ps(leave,_mm_movehl_ps(leave,leave));
+            leave=_mm_min_ss(leave,_mm_shuffle_ps(leave,leave,1));
+            const float gone=_mm_cvtss_f32(leave);
+            if (_mm_cvtss_f32(enter)>gone || gone<=best) return;
+            if (!r.ready) { r.ready=true; makeReady(k); }
+            visits+=kRun;
+            for (unsigned j=0;j<kRun;j+=4) {
+                const auto& side=g.crestBoxes[(k*kRun+j)/4].side;
+                __m128 t0[3],t1[3];
+                for (int s=0;s<3;++s) {
+                    t0[s]=_mm_mul_ps(_mm_sub_ps(_mm_load_ps(side[nearSide[s]]),in4[s]),per4[s]);
+                    t1[s]=_mm_mul_ps(_mm_sub_ps(_mm_load_ps(side[farSide[s]]),out4[s]),per4[s]);
+                }
+                const auto first=_mm_max_ps(_mm_max_ps(t0[0],t0[1]),_mm_max_ps(t0[2],_mm_setzero_ps()));
+                const auto last=_mm_min_ps(_mm_min_ps(t1[0],t1[1]),_mm_min_ps(t1[2],most));
+                for (unsigned hits=unsigned(_mm_movemask_ps(_mm_and_ps(_mm_cmple_ps(first,last),_mm_cmpgt_ps(last,_mm_set1_ps(best)))));hits;hits&=hits-1)
+                    test(g.crestFaces[k*kRun+j+std::countr_zero(hits)]);
+            }
+        };
+        int at[3],end[3],step[3];
+        float next[3],size[3];
+        cellOf(b,at); cellOf(a,end);
+        const float from[3]={b.x+34.f,b.y+30.f,b.z+kDrapeLow},go[3]={way.x,way.y,way.z};
+        for (int k=0;k<3;++k) {
+            step[k]=go[k]>0 ? 1 : -1;
+            size[k]=std::abs(go[k])>1e-5f ? cell/std::abs(go[k]) : 1e9f;
+            next[k]=std::abs(go[k])>1e-5f ? ((at[k]+(go[k]>0 ? 1 : 0))*cell-from[k])/go[k] : 1e9f;
+        }
+        for (int guard=0;guard<32;++guard) {
+            const int c=(at[2]*cy+at[1])*cx+at[0];
+            for (unsigned k=g.crestStart[c];k<g.crestStart[c+1];++k) look(g.crestList[k]);
+            const int k=next[0]<next[1] ? (next[0]<next[2] ? 0 : 2) : (next[1]<next[2] ? 1 : 2);
+
+            if (next[k]>1.f || at[k]==end[k] || best>=whole*(1.f-next[k])) break;
+            at[k]+=step[k];
+            next[k]+=size[k];
+        }
+        return best;
+    };
+    auto& need=g.drapeNeed;
+    need.assign(n,0.f);
+
+    g.drapeTwin.assign(n,0);
+    for (const auto& [a,b]:pass.drawPairs) if (!g.drapeTwin[a]) g.drapeTwin[b]=1;
+    for (size_t i=0;i<n;++i) if (weld[i]==i && !g.drapeTwin[i] && g.drape[i].z<1e5f) need[i]=probe(g.drape[i],g.drapeDir[i],0.f);
+
+    for (const auto& e:pass.drawEdges) {
+        const V3 a=g.drape[e.a],b=g.drape[e.b];
+        const float l2=len2(a-b);
+        if (a.z>1e5f || b.z>1e5f || l2<4.f || (g.drapeTwin[e.a] && g.drapeTwin[e.b])) continue;
+
+        const int cuts=l2<16.f ? 1 : l2<56.f ? 2 : 3;
+        float h=std::min(need[e.a],need[e.b]);
+        for (int j=1;j<=cuts;++j) {
+            const float w=float(j)/float(cuts+1);
+            h=probe(a*(1.f-w)+b*w,unitOr(g.drapeDir[e.a]*(1.f-w)+g.drapeDir[e.b]*w,back),h);
+        }
+        need[e.a]=std::max(need[e.a],h);
+        need[e.b]=std::max(need[e.b],h);
+    }
+
+    auto middles=[&](const auto& ids) {
+        for (size_t k=0;k+2<ids.size();k+=3) {
+            const unsigned t[3]={weld[ids[k]],weld[ids[k+1]],weld[ids[k+2]]};
+            if (g.drapeTwin[t[0]] && g.drapeTwin[t[1]] && g.drapeTwin[t[2]]) continue;
+            const V3 a=g.drape[t[0]],b=g.drape[t[1]],c=g.drape[t[2]];
+            if (const float high=max3(a.z,b.z,c.z); high>1e5f || high<2.f-kDrapeLow) continue;
+            const float size=len2(cross(b-a,c-a));
+            if (size<30.f) continue;
+            const int inner=size<200.f ? 1 : 4;
+            float h=std::min({need[t[0]],need[t[1]],need[t[2]]});
+            for (int j=0;j<inner;++j) {
+                const float w0=j==0 ? 1/3.f : j==1 ? .6f : .2f,w1=j==0 ? 1/3.f : j==2 ? .6f : .2f,w2=1.f-w0-w1;
+                h=probe(a*w0+b*w1+c*w2,unitOr(g.drapeDir[t[0]]*w0+g.drapeDir[t[1]]*w1+g.drapeDir[t[2]]*w2,back),h);
+            }
+            for (const auto v:t) need[v]=std::max(need[v],h);
+        }
+    };
+    middles(mesh.collarIndices);
+    middles(mesh.contactIndices);
+    auto share=[&](std::vector<float>& v) { for (const auto& [a,b]:pass.drawPairs) v[a]=v[b]=std::max(v[a],v[b]); };
+    share(need);
+
+    auto& low=g.sum;
+    auto& open=g.count;
+    auto& near=g.drapeNear;
+    near.clear();
+    for (unsigned i=0;i<n;++i) if (need[i]>0) near.push_back(i);
+    low=need;
+    open.assign(n,0.f);
+    float span=0,links=0;
+    for (const auto& e:pass.drawEdges) if (g.drape[e.a].z>0 && g.drape[e.a].z<1e5f) { span+=e.restLen; links+=1; }
+    const int rings=std::clamp(int(kDrapeTip*links/std::max(span,.1f)+.5f),1,3);
+    auto around=[&](auto pick) {
+        for (const auto v:near) {
+            float t=low[v];
+            for (unsigned k=pass.edgeStart[v];k<pass.edgeStart[v+1];++k) t=pick(t,low[pass.drawLinks[k].to]);
+            open[v]=t;
+        }
+        low.swap(open);
+    };
+    for (int k=0;k<rings;++k) around([](float a,float b) { return std::min(a,b); });
+    for (int k=0;k<rings;++k) around([](float a,float b) { return std::max(a,b); });
+    for (const auto v:near) need[v]=std::min(need[v],low[v]+kDrapeThin*scale);
+
+    if (const bool spent=visits>kDrapeBudget && h.size()==n; !spent) {
+        h=need;
+        constexpr int rounds=14;
+        size_t reach[rounds];
+        auto& seen=g.mark;
+        seen.assign(n,0);
+        for (const auto v:near) seen[v]=1;
+        size_t from=0;
+        for (int k=0;k<rounds;++k) {
+            for (const size_t to=near.size();from<to;++from) for (unsigned j=pass.edgeStart[near[from]];j<pass.edgeStart[near[from]+1];++j)
+                if (const auto v=pass.drawLinks[j].to; !seen[v]) { seen[v]=1; near.push_back(v); }
+            for (const auto& [a,b]:pass.drawPairs) if (seen[a]!=seen[b]) { near.push_back(seen[a] ? b : a); seen[a]=seen[b]=1; }
+            reach[k]=near.size();
+        }
+        g.drapePairs.clear();
+        for (const auto& p:pass.drawPairs) if (seen[p.first]) g.drapePairs.push_back(p);
+        for (int k=0;k<rounds;++k) {
+            for (size_t j=0;j<reach[k];++j) {
+                const auto v=near[j];
+                float sum=0.f;
+                for (unsigned l=pass.edgeStart[v];l<pass.edgeStart[v+1];++l) sum+=h[pass.drawLinks[l].to]*pass.drawLinks[l].weight;
+                g.sum[v]=sum;
+            }
+            for (size_t j=0;j<reach[k];++j)
+                if (const auto v=near[j]; pass.linkSum[v]>0) h[v]=std::max(need[v],h[v]+(g.sum[v]/pass.linkSum[v]-h[v])*.8f);
+            for (const auto& [a,b]:g.drapePairs) h[a]=h[b]=std::max(h[a],h[b]);
+        }
+    }
+    }
+    g.drapeFrom=g.drape;
+    const float up=fresh ? 1.f : 1.f-std::exp(-dt/kDrapeUp),down=fresh ? 1.f : 1.f-std::exp(-dt/kDrapeDown);
+    for (size_t i=0;i<n;++i) {
+        const auto j=weld[i];
+        const float t=h[j];
+        lift[i]+=(t-lift[i])*(t>lift[i] ? up : down);
+        if (g.drape[i].z>1e5f) continue;
+        const float fade=binds[i].freeWeight<=0 ? 1.f : clamp01((g.drape[i].z+kDrapeLow)*.1f);
+        g.drape[i]+=g.drapeDir[j]*(lift[i]*fade);
+    }
+
+    g.drapeRoom.assign(pass.drawEdges.size(),0.f);
+    for (size_t k=0;k<pass.drawEdges.size();++k) {
+        const auto& e=pass.drawEdges[k];
+        const V3 a=g.drape[e.a],b=g.drape[e.b];
+        if (a.z>1e5f || b.z>1e5f || lift[e.a]+lift[e.b]<.05f) continue;
+        const float l=len(a-b),grown=l-len(g.drapeFrom[e.a]-g.drapeFrom[e.b]);
+
+        g.drapeRoom[k]=std::clamp(std::max(grown,(l-e.restLen)*clamp01((lift[e.a]+lift[e.b])*.25f)),0.f,6.f*scale);
+    }
+    return true;
+}
+
+void limitDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
+    prepareDraw(g,pass,mesh);
+    const auto& bind=mesh.shapes[0].verts;
+    const auto& weld=pass.drawWeld;
+    const auto& edges=pass.drawEdges;
     auto& p=g.adjusted;
+    const bool roomy=g.drapeRoom.size()==edges.size();
+    g.liveEdges.assign((edges.size()+63)/64,~0ull);
+    if (edges.size()%64) g.liveEdges.back()=(1ull<<(edges.size()%64))-1;
     for (int iter=0;iter<5;++iter) {
         float peak=0;
-        for (const auto& e:edges) {
+        g.sweep(pass,[&](size_t k) {
+            const auto& e=edges[k];
             auto& a=p[e.a];
             auto& b=p[e.b];
             const auto d=b-a;
             const float d2=len2(d);
-            if (!(d2>e.restLen*e.restLen && d2<3600.f)) continue;
+            const float rest=e.restLen+(roomy ? g.drapeRoom[k] : 0.f);
+            if (!(d2>rest*rest && d2<3600.f)) return false;
             const float l=std::sqrt(d2);
-            const float excess=l-e.restLen;
+            const float excess=l-rest;
             peak=std::max(peak,excess);
             const auto diff=d*(excess/l);
             const float w=bind[e.a].freeWeight>0, v=bind[e.b].freeWeight>0;
             const float share=.5f+.38f*(w-v);
             a+=diff*share;
             b-=diff*(1.f-share);
-        }
+            return true;
+        });
         if (peak<.04f) break;
     }
     for (size_t i=0;i<weld.size();++i)
@@ -933,7 +1771,7 @@ void limitDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh) {
 }
 
 void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in,
-                const M34& inv,const MaskPose& draw,float scale,bool moving) {
+                const M34& inv,const MaskPose& draw,float scale,bool moving,bool draped) {
     auto& p=g.adjusted;
     const auto& weld=pass.drawWeld;
     const auto n=p.size();
@@ -950,16 +1788,18 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
     };
 
     auto spread=[&](float slope) {
-        for (int j=0;j<4;++j) {
-            bool changed=false;
-            for (const auto& e:pass.drawEdges) {
+        g.liveEdges.assign((pass.drawEdges.size()+63)/64,0);
+        for (unsigned v=0;v<n;++v) if (g.target[v]>0) g.wake(pass,v);
+        for (int j=0;j<4;++j)
+            if (!g.sweep(pass,[&](size_t k) {
+                const auto& e=pass.drawEdges[k];
                 auto& a=g.target[e.a]; auto& b=g.target[e.b];
                 const float maxStep=e.restLen*slope;
-                if (a>b+maxStep) {b=a-maxStep;changed=true;}
-                else if (b>a+maxStep) {a=b-maxStep;changed=true;}
-            }
-            if (!changed) break;
-        }
+                if (a>b+maxStep) b=a-maxStep;
+                else if (b>a+maxStep) a=b-maxStep;
+                else return false;
+                return true;
+            })) break;
     };
 
     constexpr auto cells=PeltGrid::columns*(PeltGrid::below+PeltGrid::above)+3;
@@ -967,15 +1807,17 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
 
     const bool sparse=!wrapped && !draw.inner && !in.manualFit && n<=512;
     auto& front=g.front; auto& rear=g.rear; auto& top=g.top;
-    front.assign(cells,-1e6f);
-    top.assign(cells,-1e6f);
     rear.assign(cells,-1e6f);
+    if (wrapped || !draped) front.assign(cells,-1e6f);
+    if (!draped) top.assign(cells,-1e6f);
     auto above=[](V3 q) {return V3{q.x,-q.z,q.y};};
     auto ahead=[](V3 q) {return V3{q.x,-q.y,q.z};};
 
     auto wide=[](V3 q) {return V3{q.x*.5f,q.y,q.z};};
     if (draw.inner) g.layerRear.assign(cells,-1e6f);
-    auto add=[&](V3 a,V3 b,V3 c,bool swept,bool cape=false) {
+    enum : unsigned { kRear=1, kFront=2, kTop=4, kLeft=8, kRight=16 };
+    const unsigned views=kRear | (wrapped || !draped ? kFront : 0u) | (draped ? 0u : kTop);
+    auto add=[&](V3 a,V3 b,V3 c,bool swept,bool cape=false,bool arm=false) {
         const auto A=xyz(a),B=xyz(b),C=xyz(c);
         const auto x=_mm_min_ps(A,_mm_min_ps(B,C)),y=_mm_max_ps(A,_mm_max_ps(B,C));
         const auto valid=_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),_mm_add_ps(A,_mm_add_ps(B,C))),_mm_set1_ps(1e30f));
@@ -988,28 +1830,141 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
             PeltGrid::cover<true>(wide(a),wide(b),wide(c),wide(lo),wide(hi),{},{},g.layerRear.data(),1.f);
         else if (!swept && lo.y<5)
             PeltGrid::cover<true>(a,b,c,lo,hi,{},{},rear.data(),1.f);
-        if (!wrapped && hi.z<8) return;
-        if (hi.y> -2) {
+        if (!wrapped && (draped || hi.z<8)) return;
+        if (hi.y> -2 && !arm) {
             const auto u=ahead(a),v=ahead(b),w=ahead(c);
             PeltGrid::cover<true>(u,v,w,V3{lo.x,-hi.y,lo.z},V3{hi.x,-lo.y,hi.z},{},{},front.data(),1.f);
         }
-        if (hi.z<(wrapped ? -6.f : 8.f)) return;
+        if (draped || hi.z<(wrapped ? -6.f : 8.f)) return;
         const auto u=above(a),v=above(b),w=above(c);
         PeltGrid::cover<true>(u,v,w,V3{lo.x,-hi.z,lo.y},V3{hi.x,-lo.z,hi.y},{},{},top.data(),1.f);
+    };
+    const auto& runs=in.armour ? pass.runsOf(*in.armour) : pass.ownRuns;
+    auto armour=[&](const std::vector<V3>& verts,size_t k) {
+        const auto* t=in.armour->indices.data()+3*k;
+        const auto a=verts[t[0]],b=verts[t[1]],c=verts[t[2]];
+        if (in.manualFit && (in.tuckSides & ((a.x+b.x+c.x)<0 ? 2u : 4u)) &&
+            max3(a.z,b.z,c.z)>-1.f) return;
+        add(a,b,c,false,false,draped && (runs.face[k]&ArmourRuns::kBeside));
+    };
+
+    const auto corner=[](__m128 v) { V3 q; std::memcpy(&q,&v,sizeof(V3)); return q; };
+    auto shows=[&](size_t r,unsigned view) {
+        const V3 lo=corner(g.runLow[r]),hi=corner(g.runHigh[r]);
+        switch (view) {
+        case kRear: return !(lo.y>=5.f) && !PeltGrid::hidden(rear.data(),lo.x,hi.x,lo.z,hi.z,-lo.y);
+        case kFront: return !(hi.y<=-2.f) && !(draped && (runs.all[r]&ArmourRuns::kBeside)) && !PeltGrid::hidden(front.data(),lo.x,hi.x,lo.z,hi.z,hi.y);
+        case kTop: return !PeltGrid::hidden(top.data(),lo.x,hi.x,lo.y,hi.y,hi.z);
+        case kLeft: return !(hi.x<pivot.x) && !(runs.all[r]&ArmourRuns::kLimb) && !PeltGrid::hidden(g.flank.data(),lo.y,hi.y,lo.z,hi.z,hi.x);
+        default: return !(lo.x>pivot.x) && !(runs.all[r]&ArmourRuns::kLimb) && !PeltGrid::hidden(g.flank.data(),lo.y,hi.y,lo.z,hi.z,-lo.x);
+        }
+    };
+    const auto turnY=_mm_set_ps(0,0,-0.f,0);
+    auto paint=[&](size_t r,unsigned want,unsigned faces) {
+        __m128 at[3*ArmourRuns::size];
+        for (unsigned k=runs.first[r];k<runs.first[r+1];++k) at[k-runs.first[r]]=fetch(g.verts[runs.corners[k]]);
+        const bool sides=(want&(kLeft|kRight))!=0,left=(want&kLeft)!=0;
+
+        const auto least=sides ? _mm_set_ps(-1e30f,-30.f,-1e30f,left ? pivot.x : -1e30f) : _mm_set_ps(-1e30f,-95.f,-56.f,-1e30f);
+        const auto most=sides ? _mm_set_ps(1e30f,16.f,1e30f,left ? 1e30f : pivot.x) : _mm_set_ps(1e30f,42.f,wrapped ? 55.f : 25.f,1e30f);
+        for (unsigned k=runs.begin[r];k<runs.begin[r+1];++k,faces>>=1) {
+            if (!(faces&1)) continue;
+            const auto s=runs.spots[k];
+            const auto a=at[s.at[0]],b=at[s.at[1]],c=at[s.at[2]];
+            const auto lo=_mm_min_ps(a,_mm_min_ps(b,c)),hi=_mm_max_ps(a,_mm_max_ps(b,c));
+            if (_mm_movemask_ps(_mm_or_ps(_mm_cmplt_ps(hi,least),_mm_cmpgt_ps(lo,most)))) continue;
+            if (g.runLoose[r]) {
+                const auto valid=_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),_mm_add_ps(a,_mm_add_ps(b,c))),_mm_set1_ps(1e30f));
+                if (_mm_movemask_ps(valid)!=15 || len2(corner(_mm_sub_ps(hi,lo)))>1200.f) continue;
+            }
+            if (sides) {
+                if (s.mark&ArmourRuns::kLimb) continue;
+                const auto way=left ? turnY : _mm_setzero_ps();
+                auto turned=[&](__m128 q) { return _mm_xor_ps(_mm_shuffle_ps(q,q,_MM_SHUFFLE(3,2,0,1)),way); };
+                const auto u=turned(a),v=turned(b),w=turned(c);
+                PeltGrid::stamp(u,v,w,_mm_min_ps(u,_mm_min_ps(v,w)),_mm_max_ps(u,_mm_max_ps(v,w)),g.flank.data());
+                continue;
+            }
+            const float low=_mm_cvtss_f32(_mm_shuffle_ps(lo,lo,1)),high=_mm_cvtss_f32(_mm_shuffle_ps(hi,hi,1)),crown=_mm_cvtss_f32(_mm_movehl_ps(hi,hi));
+            if (in.manualFit && in.tuckSides) {
+                const V3 mid=corner(_mm_add_ps(_mm_add_ps(a,b),c));
+                if ((in.tuckSides & (mid.x<0 ? 2u : 4u)) && crown>-1.f) continue;
+            }
+            if ((want&kRear) && low<5.f) PeltGrid::stamp(a,b,c,lo,hi,rear.data());
+            if (!wrapped && (draped || crown<8.f)) continue;
+
+            if ((want&kFront) && high>-2.f && !(draped && (s.mark&ArmourRuns::kBeside))) {
+                const auto u=_mm_xor_ps(a,turnY),v=_mm_xor_ps(b,turnY),w=_mm_xor_ps(c,turnY);
+                PeltGrid::stamp(u,v,w,_mm_min_ps(u,_mm_min_ps(v,w)),_mm_max_ps(u,_mm_max_ps(v,w)),front.data());
+            }
+            if ((want&kTop) && !draped && !(crown<(wrapped ? -6.f : 8.f))) {
+                auto turned=[&](__m128 q) { return _mm_xor_ps(_mm_shuffle_ps(q,q,_MM_SHUFFLE(3,1,2,0)),turnY); };
+                const auto u=turned(a),v=turned(b),w=turned(c);
+                PeltGrid::stamp(u,v,w,_mm_min_ps(u,_mm_min_ps(v,w)),_mm_max_ps(u,_mm_max_ps(v,w)),top.data());
+            }
+        }
+    };
+
+    auto drawRuns=[&](unsigned maps,const std::uint16_t* only) {
+        for (const bool later:{false,true}) for (size_t r=0;r<runs.count();++r) {
+            const unsigned faces=only ? only[r] : 0xffffu;
+            if (!faces) continue;
+            unsigned want=0;
+            for (unsigned rest=later ? maps&~pass.runSeen[r] : maps&pass.runSeen[r];rest;rest&=rest-1) if (const unsigned v=rest&(0u-rest); shows(r,v)) want|=v;
+            if (!want) continue;
+            if (later) pass.runSeen[r]|=static_cast<unsigned char>(want);
+            paint(r,want,faces);
+        }
+
+        if (pass.runAge%4==0) for (size_t r=0;r<runs.count();++r)
+            for (unsigned rest=pass.runSeen[r]&maps;rest;rest&=rest-1) if (const unsigned v=rest&(0u-rest); !shows(r,v)) pass.runSeen[r]&=static_cast<unsigned char>(~v);
+    };
+
+    constexpr float kNear=2.f;
+    constexpr size_t squares=size_t(PeltGrid::tilesX)*PeltGrid::tilesZ;
+    const float room=.38f*scale+.01f;
+    bool partly=false;
+    auto clip=[&] {
+        g.floors.assign(2*squares,1e30f);
+        eachPanel([&](unsigned i,unsigned j,unsigned k) {
+            const auto A=xyz(p[i]),B=xyz(p[j]),C=xyz(p[k]);
+            const V3 lo=corner(_mm_min_ps(A,_mm_min_ps(B,C))),hi=corner(_mm_max_ps(A,_mm_max_ps(B,C)));
+            if (!(len2(hi-lo)<1e4f)) return;
+            const float mid=corner(_mm_add_ps(A,_mm_add_ps(B,C))).y/3.f-pivot.y;
+            const float behind=mid<3.f ? -hi.y-kNear-room : 1e30f,before=mid>-3.f ? lo.y-kNear-room : 1e30f;
+            PeltGrid::eachTile(lo.x-1.f,hi.x+1.f,lo.z-1.f,hi.z+1.f,[&](size_t t) {
+                g.floors[t]=std::min(g.floors[t],behind);
+                g.floors[t+squares]=std::min(g.floors[t+squares],before);
+                return true;
+            });
+        });
+        auto open=[&](std::vector<float>& map,const float* floor) {
+            for (int z=0;z<PeltGrid::tilesZ*PeltGrid::tile;++z) for (int x=0;x<PeltGrid::tilesX;++x) {
+                auto* at=map.data()+z*PeltGrid::columns+x*PeltGrid::tile;
+                _mm_storeu_ps(at,_mm_max_ps(_mm_loadu_ps(at),_mm_set1_ps(floor[size_t(z/PeltGrid::tile)*PeltGrid::tilesX+x])));
+            }
+        };
+        open(rear,g.floors.data());
+        if (views&kFront) open(front,g.floors.data()+squares);
+        partly=true;
+    };
+    auto known=[&](bool forward,V3 lo,V3 hi) {
+        const float* floor=g.floors.data()+(forward ? squares : 0);
+        const float deepest=(forward ? lo.y : -hi.y)-room;
+        return PeltGrid::eachTile(lo.x,hi.x,lo.z,hi.z,[&](size_t t) { return floor[t]<=deepest; });
+    };
+    const std::uint16_t* afresh=nullptr;
+    auto drawAll=[&] { drawRuns(views,afresh); };
+    auto saved=[&] {
+        rear=pass.rigid.rear;
+        if (views&kFront) front=pass.rigid.front;
+        if (views&kTop) top=pass.rigid.top;
     };
 
     if (in.armour && in.hasShell) {
         const auto& ids=in.armour->indices;
-        auto triangle=[&](unsigned k) {
-            const auto* t=ids.data()+k;
-            if (t[0]>=g.verts.size() || t[1]>=g.verts.size() || t[2]>=g.verts.size()) return;
-            const auto a=g.verts[t[0]],b=g.verts[t[1]],c=g.verts[t[2]];
-            if (in.manualFit && (in.tuckSides & ((a.x+b.x+c.x)<0 ? 2u : 4u)) &&
-                std::max({a.z,b.z,c.z})>-1.f) return;
-            add(a,b,c,false);
-        };
         auto& cache=pass.rigid;
-        const unsigned mode=(wrapped ? 8u : 0u) | (in.manualFit ? in.tuckSides : 0u);
+        const unsigned mode=(wrapped ? 8u : 0u) | (draped ? 16u : 0u) | (in.manualFit ? in.tuckSides : 0u);
         const bool use=ids.size()>=6000 && !in.tuckSides;
         if (!use || cache.surface.lock()!=in.armour || cache.mode!=mode || cache.bind.size()!=g.verts.size()) {
             if (use) {
@@ -1018,45 +1973,78 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
                 cache.bind=g.verts;
                 cache.classified=false;
             }
-            for (unsigned k=0;k+2<ids.size();k+=3) triangle(k);
+            if (draped && !draw.inner) clip();
+            drawAll();
         } else {
-            auto steady=[&](unsigned i) {
-                return i<g.verts.size() && len2(g.verts[i]-cache.bind[i])<.0004f;
-            };
+            const auto stood=[&](size_t i) { return len2(g.verts[i]-cache.bind[i])<.0004f; };
+            auto stands=[&](const auto& still,size_t k) { const auto* t=ids.data()+3*k; return still[t[0]] && still[t[1]] && still[t[2]]; };
             bool reuse=cache.classified;
-            if (reuse) for (auto i:cache.vertices) if (!steady(i)) { reuse=false; break; }
-            if (!reuse) {
-                cache.vertices.clear();
-                cache.dynamic.clear();
-                g.mark.assign(g.verts.size(),0);
-                for (unsigned k=0;k+2<ids.size();k+=3) {
-                    const auto* t=ids.data()+k;
-                    if (steady(t[0]) && steady(t[1]) && steady(t[2])) {
-                        for (unsigned j=0;j<3;++j)
-                            if (!g.mark[t[j]]) { g.mark[t[j]]=1; cache.vertices.push_back(t[j]); }
-                        triangle(k);
-                    } else cache.dynamic.push_back(k);
-                }
-                cache.bind=g.verts;
-                cache.front=front;
-                cache.rear=rear;
-                cache.top=top;
-                cache.classified=true;
-            } else {
-                front=cache.front;
-                rear=cache.rear;
-                top=cache.top;
+            if (reuse && cache.drawn) for (auto i:cache.vertices) if (!stood(i)) { reuse=false; break; }
+            if (!reuse || !cache.drawn) {
+                standing(g.verts,cache.bind,g.steady);
+                bool begun=false;
+                if (reuse) for (size_t i=0;i<g.steady.size();++i) begun|=cache.steady[i]>g.steady[i];
+                if (begun) for (const unsigned k:runs.order) if (stands(cache.steady,k) && !stands(g.steady,k)) { reuse=false; break; }
             }
-            for (auto k:cache.dynamic) triangle(k);
+            if (!reuse) {
+                cache.steady.swap(g.steady);
+                cache.bind=g.verts;
+                cache.classified=true;
+                cache.drawn=false;
+                if (draped && !draw.inner) clip();
+                drawAll();
+            } else {
+                if (!cache.drawn) {
+                    cache.vertices.clear();
+                    cache.moving.assign(runs.count(),0);
+                    g.mark.assign(g.verts.size(),0);
+                    for (size_t r=0;r<runs.count();++r) {
+                        bool any=false;
+                        for (unsigned i=runs.first[r];i<runs.first[r+1];++i) any|=cache.steady[runs.corners[i]]!=0;
+                        if (!any) { cache.moving[r]=0xffff; continue; }
+                        for (unsigned i=runs.begin[r];i<runs.begin[r+1];++i) {
+                            const unsigned k=runs.order[i];
+                            if (!stands(cache.steady,k)) { cache.moving[r]|=static_cast<std::uint16_t>(1u<<(i-runs.begin[r])); continue; }
+                            const auto* t=ids.data()+3*k;
+                            for (unsigned j=0;j<3;++j) g.mark[t[j]]=1;
+                            armour(cache.bind,k);
+                        }
+                    }
+                    for (unsigned i=0;i<g.mark.size();++i) if (g.mark[i]) cache.vertices.push_back(i);
+                    cache.rear=rear;
+                    if (views&kFront) cache.front=front;
+                    if (views&kTop) cache.top=top;
+                    cache.drawn=true;
+                } else saved();
+                afresh=cache.moving.data();
+                if (draped && !draw.inner) clip();
+                drawAll();
+            }
         }
     }
-    if (moving) for(size_t i=0;i<cells;++i) rear[i]=std::max(rear[i],g.pelts.rearMap[i]);
-
-    for (unsigned i=0;i<g.beltCount;++i) {
-        const auto* v=g.faces[i].tri.p;
-        PeltGrid::cover<true>(v[0],v[1],v[2],vmin(v[0],vmin(v[1],v[2])),
-            vmax(v[0],vmax(v[1],v[2])),{},{},rear.data(),1.f);
-    }
+    auto moved=[&] {
+        if (moving) for (size_t i=0;i+4<=cells;i+=4) _mm_storeu_ps(rear.data()+i,_mm_max_ps(_mm_loadu_ps(g.pelts.rearMap.data()+i),_mm_loadu_ps(rear.data()+i)));
+        if (moving) {
+            auto upper=[&](const auto& ids) {
+                for (size_t i=0;i+2<ids.size();i+=3) {
+                    const auto* t=&ids[i];
+                    if (t[0]>=g.verts.size() || t[1]>=g.verts.size() || t[2]>=g.verts.size()) continue;
+                    const auto a=g.verts[t[0]],b=g.verts[t[1]],c=g.verts[t[2]];
+                    if (wrapped || a.z>=8 || b.z>=8 || c.z>=8) add(a,b,c,true);
+                }
+            };
+            upper(in.armour->peltIndices);
+            upper(in.armour->skirtIndices);
+        }
+    };
+    moved();
+    auto whole=[&] {
+        partly=false;
+        if (afresh) saved();
+        else for (auto* map:{&rear,&front}) std::fill(map->begin(),map->end(),-1e6f);
+        drawAll();
+        moved();
+    };
 
     if (draw.inner && draw.inner->mesh) {
         const auto& points=draw.inner->points;
@@ -1070,18 +2058,6 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
         panels(draw.inner->mesh->collarIndices);
         panels(draw.inner->mesh->contactIndices);
         if (draw.inner->patches) panels(*draw.inner->patches);
-    }
-    if (moving) {
-        auto upper=[&](const auto& ids) {
-            for (size_t i=0;i+2<ids.size();i+=3) {
-                const auto* t=&ids[i];
-                if (t[0]>=g.verts.size() || t[1]>=g.verts.size() || t[2]>=g.verts.size()) continue;
-                const auto a=g.verts[t[0]],b=g.verts[t[1]],c=g.verts[t[2]];
-                if (wrapped || a.z>=8 || b.z>=8 || c.z>=8) add(a,b,c,true);
-            }
-        };
-        upper(in.armour->peltIndices);
-        upper(in.armour->skirtIndices);
     }
 
     const float crest=draw.inner ? std::max(22.f,*std::max_element(top.begin(),top.end())+.95f*scale) : 0.f;
@@ -1102,7 +2078,7 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
     auto& codes=g.neckCode;
     V3 centres[3]{};
     float radii[3]{};
-    __m128 low[3]{},high[3]{};
+    __m128 low[3]{},high[3]{},neckLow{},neckHigh{};
     if (neck.valid) {
         codes.resize(n);
         centres[0]=neck.base;
@@ -1114,66 +2090,115 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
             low[j]=_mm_sub_ps(xyz(centres[j]),r);
             high[j]=_mm_add_ps(xyz(centres[j]),r);
         }
+        neckLow=_mm_max_ps(_mm_min_ps(low[0],_mm_min_ps(low[1],low[2])),_mm_set_ps(-1e30f,11.f,-1e30f,-1e30f));
+        neckHigh=_mm_min_ps(_mm_max_ps(high[0],_mm_max_ps(high[1],high[2])),_mm_set_ps(1e30f,41.f,1e30f,1e30f));
     }
     auto classify=[&](V3 q) {
         const auto v=xyz(q);
-        auto outside=[&](unsigned j) {
-            return unsigned(_mm_movemask_ps(_mm_cmplt_ps(v,low[j]))) |
-                  (unsigned(_mm_movemask_ps(_mm_cmpgt_ps(v,high[j])))<<3);
-        };
-        return outside(0) | (outside(1)<<6) | (outside(2)<<12) |
-               (unsigned(q.z<11)<<18) | (unsigned(q.z>41)<<19);
+        return static_cast<unsigned char>(_mm_movemask_ps(_mm_cmplt_ps(v,neckLow))|(_mm_movemask_ps(_mm_cmpgt_ps(v,neckHigh))<<4));
     };
     const bool lined=!draw.inner && !wrapped && mesh.field.size()==n;
     g.mark.assign(n,1);
+    auto& from=g.fitFrom;
+    if (draped) { from.resize(n); for (size_t i=0;i<n;++i) from[i]=p[i].y; }
+
+    auto ask=[&](unsigned i,unsigned j,unsigned k) -> Grid::Ask {
+        const auto a=p[i],b=p[j],c=p[k];
+        const auto A=xyz(a),B=xyz(b),C=xyz(c);
+        const auto mn=_mm_min_ps(A,_mm_min_ps(B,C)),mx=_mm_max_ps(A,_mm_max_ps(B,C));
+        const auto valid=_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),_mm_add_ps(A,_mm_add_ps(B,C))),_mm_set1_ps(1e30f));
+        if (_mm_movemask_ps(valid)!=15) return {};
+        V3 lo,hi;
+        std::memcpy(&lo,&mn,sizeof(V3));
+        std::memcpy(&hi,&mx,sizeof(V3));
+
+        if (lo.z>40 || hi.z< -95 || hi.y<(draw.inner ? -115.f : -65.f) || len2(hi-lo)>(draw.inner ? 3600.f : 1600.f)) return {};
+        const auto mid=(a+b+c)/3.f;
+        const bool forward=mid.y>pivot.y;
+
+        const bool swing=moving && g.pelts.highSwing && !wrapped && hi.y< -7.f && mid.z<18.f;
+        const bool upper=(mid.z>10.5f && lo.z>7.f && !swing) ||
+            (wrapped && mid.z>1.f && lo.z> -6 && std::abs(mid.x)>8 && std::abs(mid.y-pivot.y)<7.f);
+        if (draped && upper) return {};
+        if (!upper && !wrapped && (forward || mid.y>0)) return {};
+        const bool both=!wrapped && !upper && moving && !forward &&
+            hi.y<=-.5f && hi.y>= -98 && a.y+b.y+c.y<=-4.5f;
+        if (partly && !known(forward,lo,hi)) whole();
+        float out=both ? PeltGrid::cover<false,true>(a,b,c,lo,hi,{},{},rear.data(),scale,.38f,g.pelts.rearMap.data()) :
+            forward ? clear(front,ahead(a),ahead(b),ahead(c),{lo.x,-hi.y,lo.z},{hi.x,-lo.y,hi.z}) :
+            clear(rear,a,b,c,lo,hi);
+        if (draw.inner && !forward)
+            out=std::max(out,clear(g.layerRear,wide(a),wide(b),wide(c),wide(lo),wide(hi)));
+        if (wrapped && !upper && !forward && moving) out=std::max(out,g.pelts.project(a,b,c,scale));
+        if (out<.01f) return {};
+
+        if (draped && wrapped) {
+            const float face=cross(b-a,c-a).y;
+            if (forward ? face<0 : face>0) return {};
+        }
+
+        if (draped && forward && out>7.f*scale) return {};
+
+        if (draped && !forward && mid.z>-18.f && std::abs(mid.x-pivot.x)>8.f) {
+            out=std::min(out,(1.f-clamp01((std::abs(mid.x-pivot.x)-8.f)*.25f)*clamp01((mid.z+18.f)*.125f))*12.f*scale);
+            if (out<.01f) return {};
+        }
+        const float up=upper ? clear(top,above(a),above(b),above(c),{lo.x,-hi.z,lo.y},{hi.x,-lo.z,hi.y}) : 100.f;
+        if (up<.01f) return {};
+        const float cost=1.f+3.f*clamp01((9.f-std::abs(mid.x-pivot.x))*.35f);
+        const bool nape=upper && std::abs(mid.x-pivot.x)<4.f && mid.y<pivot.y-3.f;
+        const float ridge=sparse && std::abs(mid.x-pivot.x)>8.f ? 7.f : 3.f;
+        const bool lift=upper && !nape && (up*cost<out || (!wrapped && out>6.f*scale) || std::abs(mid.y-pivot.y)<ridge);
+        Grid::Ask r;
+        r.push=lift ? up : out;
+        r.way=lift ? 1 : forward ? 2 : 3;
+        r.upper=upper;
+        r.deep=both && out>5.f*scale;
+        return r;
+    };
+
+    auto& asks=g.asks;
+    asks.resize((mesh.collarIndices.size()+mesh.contactIndices.size()+(draw.patches ? draw.patches->size() : 0))/3);
+    g.passFrom=p;
+    g.passMoved.assign(n,0);
     for (int iter=0;iter<(draw.inner ? 12 : wrapped ? 10 : 8);++iter) {
+        if (iter) {
+            bool still=true;
+            for (size_t i=0;i<n;++i) if (std::memcmp(&g.passFrom[i],&p[i],sizeof(V3))) {
+                g.passFrom[i]=p[i];
+                g.passMoved[i]=static_cast<unsigned char>(iter);
+                still=false;
+            }
+
+            if (still && iter>=3 && !lined && g.mark==g.passMark) break;
+        }
+        g.passMark=g.mark;
         g.target.assign(n,0.f);
         g.sum.assign(n,0.f);
         g.count.assign(n,0.f);
         bool touched=false, moveUp=false, moveFront=false, moveBack=false;
+        size_t panel=0;
         eachPanel([&](unsigned i,unsigned j,unsigned k) {
+            auto& a=asks[panel++];
             if (!(g.mark[weld[i]]|g.mark[weld[j]]|g.mark[weld[k]])) return;
-            const auto a=p[i],b=p[j],c=p[k];
-            const auto A=xyz(a),B=xyz(b),C=xyz(c);
-            const auto mn=_mm_min_ps(A,_mm_min_ps(B,C)),mx=_mm_max_ps(A,_mm_max_ps(B,C));
-            const auto valid=_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),_mm_add_ps(A,_mm_add_ps(B,C))),_mm_set1_ps(1e30f));
-            if (_mm_movemask_ps(valid)!=15) return;
-            V3 lo,hi;
-            std::memcpy(&lo,&mn,sizeof(V3));
-            std::memcpy(&hi,&mx,sizeof(V3));
-
-            if (lo.z>40 || hi.z< -95 || hi.y<(draw.inner ? -115.f : -65.f) || len2(hi-lo)>(draw.inner ? 3600.f : 1600.f)) return;
-            const auto mid=(a+b+c)/3.f;
-            const bool forward=mid.y>pivot.y;
-
-            const bool swing=moving && g.pelts.highSwing && !wrapped && hi.y< -7.f && mid.z<18.f;
-            const bool upper=(mid.z>10.5f && lo.z>7.f && !swing) ||
-                (wrapped && mid.z>1.f && lo.z> -6 && std::abs(mid.x)>8 && std::abs(mid.y-pivot.y)<7.f);
-            if (!upper && !wrapped && (forward || mid.y>0)) return;
-            const bool both=!wrapped && !upper && moving && !forward &&
-                hi.y<=-.5f && hi.y>= -98 && a.y+b.y+c.y<=-4.5f;
-            float out=both ? PeltGrid::cover<false,true>(a,b,c,lo,hi,{},{},rear.data(),scale,.38f,g.pelts.rearMap.data()) :
-                forward ? clear(front,ahead(a),ahead(b),ahead(c),{lo.x,-hi.y,lo.z},{hi.x,-lo.y,hi.z}) :
-                clear(rear,a,b,c,lo,hi);
-            if (draw.inner && !forward)
-                out=std::max(out,clear(g.layerRear,wide(a),wide(b),wide(c),wide(lo),wide(hi)));
-            if (wrapped && !upper && !forward && moving) out=std::max(out,g.pelts.project(a,b,c,scale));
-            if (out<.01f) return;
-            const float up=upper ? clear(top,above(a),above(b),above(c),{lo.x,-hi.z,lo.y},{hi.x,-lo.z,hi.y}) : 100.f;
-            if (up<.01f) return;
-            const float cost=1.f+3.f*clamp01((9.f-std::abs(mid.x-pivot.x))*.35f);
-            const bool nape=upper && std::abs(mid.x-pivot.x)<4.f && mid.y<pivot.y-3.f;
-            const float ridge=sparse && std::abs(mid.x-pivot.x)>8.f ? 7.f : 3.f;
-            const bool lift=upper && !nape && (up*cost<out || (!wrapped && out>6.f*scale) || std::abs(mid.y-pivot.y)<ridge);
-            const bool deep=both && out>5.f*scale;
-            const float h=std::min(lift ? up : out,(draw.inner ? (upper ? 5.f : iter?12.f:20.f) :
-                wrapped ? (iter?3.f:7.f) : upper ? (iter?2.f:5.f) : (iter && !deep ? 3.f : 12.f))*scale);
-            (lift ? moveUp : forward ? moveFront : moveBack)=true;
-            auto& dst=lift ? g.target : forward ? g.sum : g.count;
+            if (!iter || g.passMoved[i]>a.pass || g.passMoved[j]>a.pass || g.passMoved[k]>a.pass) {
+                a=ask(i,j,k);
+                a.pass=static_cast<unsigned char>(iter);
+            }
+            if (!a.way) return;
+            const float h=std::min(a.push,(draw.inner ? (a.upper ? 5.f : iter?12.f:20.f) :
+                wrapped ? (iter?3.f:7.f) : a.upper ? (iter?2.f:5.f) : (iter && !a.deep ? 3.f : 12.f))*scale);
+            (a.way==1 ? moveUp : a.way==2 ? moveFront : moveBack)=true;
+            auto& dst=a.way==1 ? g.target : a.way==2 ? g.sum : g.count;
             for (auto v:{i,j,k}) dst[weld[v]]=std::max(dst[weld[v]],h);
             touched=true;
         });
         if (!touched && iter>=(lined ? 3 : 2)) break;
+
+        if (draped) for (const auto& [a,b]:pass.drawPairs) {
+            g.sum[a]=g.sum[b]=std::max(g.sum[a],g.sum[b]);
+            g.count[a]=g.count[b]=std::max(g.count[a],g.count[b]);
+        }
 
         if (lined && iter>=3 && iter<7) shareContact(g,mesh,weld);
         else {
@@ -1181,12 +2206,18 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
             if (moveFront) { g.target.swap(g.sum); spread(draw.inner ? .61f : .45f); g.target.swap(g.sum); }
             if (moveBack) { g.target.swap(g.count); spread(draw.inner ? .61f : .45f); g.target.swap(g.count); }
         }
+        if (draped) for (const auto& [a,b]:pass.drawPairs) {
+            g.sum[a]=g.sum[b]=std::max(g.sum[a],g.sum[b]);
+            g.count[a]=g.count[b]=std::max(g.count[a],g.count[b]);
+        }
         for (size_t i=0;i<n;++i) {
             const auto v=weld[i];
             const float height=g.target[v];
             const float dy=g.sum[v]-g.count[v];
             g.mark[i]=height>.001f || std::abs(dy)>.001f;
-            p[i].y+=dy;
+
+            p[i].y+=draped && dy>0 ? std::clamp(from[i]+kFitForward*scale-p[i].y,0.f,dy) :
+                draped && wrapped ? std::clamp(from[i]-kFitBack*scale*(1.f-.65f*clamp01((std::abs(p[i].x-pivot.x)-5.f)*.33f))-p[i].y,dy,0.f) : dy;
             if (!g.frontFloor.empty()) p[i].y=std::max(p[i].y,g.frontFloor[i]);
 
             const auto q=p[i]-pivot;
@@ -1222,10 +2253,12 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
         if (neck.valid && iter>=1) {
             for (size_t i=0;i<n;++i) codes[i]=classify(p[i]);
             eachPanel([&](unsigned a,unsigned b,unsigned c) {
-                unsigned outside=codes[a]&codes[b]&codes[c];
-                if (outside & (3u<<18)) return;
+                if (codes[a]&codes[b]&codes[c]) return;
                 for (unsigned j=0;j<3;++j) {
-                    if (outside & (63u<<(6*j))) continue;
+                    const auto A=xyz(p[a]),B=xyz(p[b]),C=xyz(p[c]);
+                    const auto under=_mm_and_ps(_mm_cmplt_ps(A,low[j]),_mm_and_ps(_mm_cmplt_ps(B,low[j]),_mm_cmplt_ps(C,low[j])));
+                    const auto over=_mm_and_ps(_mm_cmpgt_ps(A,high[j]),_mm_and_ps(_mm_cmpgt_ps(B,high[j]),_mm_cmpgt_ps(C,high[j])));
+                    if (_mm_movemask_ps(_mm_or_ps(under,over))) continue;
                     const auto point=centres[j];
                     const float radius=radii[j];
                     const Triangle tri{{p[a],p[b],p[c]}};
@@ -1239,13 +2272,74 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
                         codes[v]=classify(p[v]);
                         g.mark[weld[v]]=1;
                     }
-                    outside=codes[a]&codes[b]&codes[c];
                     touched=true;
                 }
             });
         }
 
         if (!touched && (iter>=1 || !lined)) break;
+    }
+
+    if (draped && wrapped && !draw.inner && in.armour && in.hasShell && g.verts.size()==in.armour->points.size()) {
+        auto side=[](V3 q,float to) {return V3{q.y,-q.x*to,q.z};};
+        auto& flank=g.flank;
+
+        auto& ribs=g.ribs;
+        ribs.clear();
+        eachPanel([&](unsigned i,unsigned j,unsigned k) {
+            const auto a=p[i],b=p[j],c=p[k];
+            const auto at=(a+b+c)/3.f;
+            if (at.z<=14.f && at.z>=-26.f && std::abs(at.y-pivot.y)<=12.f && finite(a) && finite(b) && finite(c)) ribs.push_back({i,j,k,false});
+        });
+        for (const float to:{1.f,-1.f}) {
+            bool any=false;
+            auto beside=[&](unsigned i,unsigned j,unsigned k,V3& mid) {
+                const auto a=p[i],b=p[j],c=p[k];
+                if (!finite(a) || !finite(b) || !finite(c)) return false;
+                mid=(a+b+c)/3.f;
+                if ((mid.x-pivot.x)*to<3.f || mid.z>14.f || mid.z<-26.f || std::abs(mid.y-pivot.y)>12.f) return false;
+                const V3 f=cross(b-a,c-a);
+                return f.x*f.x>.16f*len2(f) && len2(vmax(a,vmax(b,c))-vmin(a,vmin(b,c)))<900.f;
+            };
+            V3 mid{};
+            for (const auto& r:ribs) if (beside(r.i,r.j,r.k,mid)) { any=true; break; }
+            if (!any) continue;
+
+            flank.assign(cells,1e30f);
+            for (auto& [i,j,k,open]:ribs) {
+                const V3 lo=vmin(p[i],vmin(p[j],p[k])),hi=vmax(p[i],vmax(p[j],p[k]));
+                open=((p[i].x+p[j].x+p[k].x)/3.f-pivot.x)*to>1.f;
+                if (!open || !(len2(hi-lo)<1e4f)) continue;
+                const float inside=(to>0 ? lo.x : -hi.x)-room;
+                const float y0=lo.y+PeltGrid::halfX,y1=hi.y+PeltGrid::halfX,z0=lo.z+PeltGrid::below,z1=hi.z+PeltGrid::below;
+                if (y1<0 || y0>=PeltGrid::columns || z1<0 || z0>=PeltGrid::below+PeltGrid::above) continue;
+                const int firstY=int(std::max(0.f,y0)),lastY=std::min(PeltGrid::columns-1,int(y1)),lastZ=std::min(PeltGrid::below+PeltGrid::above-1,int(z1));
+                for (int row=int(std::max(0.f,z0));row<=lastZ;++row)
+                    for (float* q=flank.data()+row*PeltGrid::columns+firstY;q<=flank.data()+row*PeltGrid::columns+lastY;++q) *q=std::min(*q,inside);
+            }
+            drawRuns(to>0 ? kLeft : kRight,nullptr);
+            for (int iter=0;iter<3;++iter) {
+                g.target.assign(n,0.f);
+                bool moved=false;
+                for (const auto& [i,j,k,open]:ribs) {
+                    if (!beside(i,j,k,mid)) continue;
+                    if (!open) {
+                        flank.assign(cells,-1e6f);
+                        drawRuns(to>0 ? kLeft : kRight,nullptr);
+                        for (auto& r:ribs) r.open=true;
+                    }
+                    const auto a=side(p[i],to),b=side(p[j],to),c=side(p[k],to);
+                    const float out=clear(flank,a,b,c,vmin(a,vmin(b,c)),vmax(a,vmax(b,c)));
+                    if (out<.05f || out>9.f*scale) continue;
+                    for (auto v:{i,j,k}) g.target[weld[v]]=std::max(g.target[weld[v]],std::min(out,5.f*scale));
+                    moved=true;
+                }
+                if (!moved) break;
+                for (const auto& [a,b]:pass.drawPairs) g.target[weld[a]]=g.target[weld[b]]=std::max(g.target[weld[a]],g.target[weld[b]]);
+                spread(.45f);
+                for (size_t i=0;i<n;++i) p[i].x+=to*g.target[weld[i]]*(1.f-g.drapePin[i]);
+            }
+        }
     }
 
     if (draw.inner && wrapped) {
@@ -1279,8 +2373,32 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
     }
 }
 
+void rideHood(Grid& g,const ClothMesh& mesh,const MaskPose& draw,const FrameInput& in) {
+    if (mesh.rides.empty() || g.hood.size()!=g.adjusted.size()) return;
+    const auto count=g.adjusted.size();
+    g.rideMove.resize(count);
+    const bool skin=draw.rest && draw.rest->size()==count && draw.weights.size()==count && in.boneMats;
+    for (const auto i:mesh.rideFrom) {
+        V3 move{};
+        if (skin) {
+            float sum;
+            const V3 a=g.pins.at(draw.weights[i],(*draw.rest)[i],sum);
+            if (sum>.95f && finite(g.adjusted[i])) move=g.adjusted[i]-a;
+        }
+        g.rideMove[i]=finite(move) && len2(move)<900.f ? move : V3{};
+    }
+    for (const auto& r:mesh.rides) {
+        V3 move{};
+        for (unsigned k=r.first;k<r.first+r.count;++k) move+=g.rideMove[mesh.rideOn[k].first]*mesh.rideOn[k].second;
+        const auto q=g.hood[r.vertex];
+        if (!finite(q) || q.z>1e5f) continue;
+        g.cloth[r.vertex]=q;
+        g.adjusted[r.vertex]=q+move;
+    }
+}
+
 void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in,
-               const M34& inv,const MaskPose& draw,float dt,StepStats& stats,bool steady) {
+               const M34& inv,const MaskPose& draw,float dt,StepStats& stats,bool steady,float gearMargin) {
     const auto& binds=mesh.shapes[0].verts;
     const auto count=binds.size();
     const float scale=uniformScale(inv);
@@ -1288,6 +2406,15 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
     if (pelts) g.pelts.gather(*in.armour,g.verts,pass);
     else pass.lastPelt.clear();
     g.adjusted=g.cloth;
+    if (in.armour && in.hasShell) {
+        g.boxRuns(pass.runsOf(*in.armour));
+        ++pass.runAge;
+    }
+    const bool draped=drapeCollar(g,pass,mesh,in,inv,draw,scale,dt);
+    auto keepDrape=[&] {
+        if (draped) for (size_t i=0;i<count;++i) if (g.drapePin[i]>0) g.adjusted[i]+=(g.drape[i]-g.adjusted[i])*g.drapePin[i];
+    };
+    if (draped) for (size_t i=0;i<count;++i) if (binds[i].freeWeight>0 && g.drape[i].z<1e5f) g.adjusted[i]=g.drape[i];
 
     M34 skinToRef;
     const bool validRest=draw.wrapped && draw.skin && invertAffine(pass.refToSkin,skinToRef);
@@ -1300,12 +2427,15 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
             const auto r=skinToRef.point((*draw.skin)[i]);
             if (binds[i].freeWeight>0) {
                 const float gain=clamp01((5.f-r.z)*.04f);
+                const V3 lift=draped && g.drape[i].z<1e5f ? g.drape[i]-g.drapeFrom[i] : V3{};
+                q-=lift;
                 q.x=r.x+std::clamp(q.x-r.x,-9.f,9.f)*gain;
                 q.z=r.z+std::clamp(q.z-r.z,-8.f,8.f)*gain;
                 q.y=r.y+std::clamp(q.y-r.y,r.y<0 ? -28.f : -3.f,r.y<0 ? 3.f : 12.f)*gain;
+                q+=lift;
             }
 
-            if (r.y<0 && r.z<10 && std::abs(r.x)>7) {
+            if (!draped && r.y<0 && r.z<10 && std::abs(r.x)>7) {
                 q.y=std::min(q.y,-9.f);
                 q.z=std::clamp(q.z,r.z-6.f,r.z+6.f);
             }
@@ -1327,7 +2457,7 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
     }
 
     const auto nape=inv.point(in.shellBones[4].trans());
-    if (finite(nape) && nape.z>12 && nape.z<30 && std::abs(nape.x)<8 && std::abs(nape.y)<10) {
+    if (!draped && finite(nape) && nape.z>12 && nape.z<30 && std::abs(nape.x)<8 && std::abs(nape.y)<10) {
         for (auto& q:g.adjusted) {
             if (q.z<=nape.z+1 || q.z>42) continue;
             const float blend=clamp01((12.f-std::abs(q.x-nape.x))*.2f)*clamp01((nape.y+4.f-q.y)*.25f);
@@ -1367,7 +2497,9 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
         }
         rest=g.adjusted;
     } else rest.clear();
+    keepDrape();
     limitDraw(g,pass,mesh);
+    keepDrape();
     if (neck.valid) for(auto& q:g.adjusted) {
         if (q.z<13 || q.z>35) continue;
         const auto d=q-neck.base;
@@ -1379,7 +2511,7 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
 
     const auto& weld=pass.drawWeld;
 
-    for (int iteration=0;neck.valid && iteration<(steady ? 3 : 2);++iteration) {
+    for (int iteration=0;!draped && neck.valid && iteration<(steady ? 3 : 2);++iteration) {
         g.sum.assign(count,0);
         g.count.assign(count,0);
         for (const auto& e:pass.drawEdges) {
@@ -1425,7 +2557,9 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
     if (!anchor) g.baseFit=g.adjusted;
 
     auto shoulderBand=[](float z) { return clamp01((z+6.f)*.125f); };
-    if (anchor && warm.size()==count) {
+
+    if (draped && !draw.wrapped) {
+    } else if (anchor && warm.size()==count) {
         const float hold=std::exp(-dt/.30f);
         for(size_t i=0;i<count;++i) {
             auto& q=g.adjusted[i];
@@ -1440,7 +2574,35 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
             if (w>0 && len2(warm[i])<900.f) g.adjusted[i]+=warm[i]*std::min(w,2.5f/std::max(1.f,len(warm[i])));
         }
     }
-    fitSurface(g,pass,mesh,in,inv,draw,scale,pelts);
+    keepDrape();
+    if (draped) g.drapeFrom=g.adjusted;
+    fitSurface(g,pass,mesh,in,inv,draw,scale,pelts,draped);
+    keepDrape();
+
+    if (draped) {
+        g.sum.assign(count,0.f);
+        for (const auto& [a,b]:pass.drawPairs) { g.sum[a]=std::max(g.sum[a],g.drapePin[b]); g.sum[b]=std::max(g.sum[b],g.drapePin[a]); }
+        for (size_t i=0;i<count;++i) if (const float k=g.sum[pass.drawWeld[i]]*(1.f-g.drapePin[i]); k>0 && finite(g.adjusted[i])) g.adjusted[i]+=(g.drapeFrom[i]-g.adjusted[i])*k;
+    }
+    if (in.hipGearCount > 0 && !draw.wrapped && !draw.inner && g.before.size() == count) {
+        HipCapsule hipCaps[kMaxHipGear];
+        const std::uint32_t nHip = buildHipCapsules(in.hipGear, in.hipGearCount, inv, scale,
+                                                    (std::min(gearMargin, 0.75f) + 0.95f) * scale, 7.0f * scale,
+                                                    hipCaps, kMaxHipGear);
+        if (nHip > 0) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (binds[i].freeWeight <= 0.0f || (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+                if (!finite(g.adjusted[i]) || !finite(g.before[i]) || g.adjusted[i].y <= g.before[i].y) continue;
+                const V3 rest = (pass.drawRest.size() == count && finite(pass.drawRest[i])) ? pass.drawRest[i] : g.before[i];
+                float bestLy = 0.0f;
+                for (std::uint32_t hI = 0; hI < nHip; ++hI) {
+                    float ly = 0.0f, cy = 0.0f, px = 0.0f;
+                    if (drapeOverHipCapsule(g.adjusted[i], rest, hipCaps[hI], scale, ly, cy, px) && ly > bestLy) bestLy = ly;
+                }
+                if (bestLy > 0.0f) g.adjusted[i].y -= std::min(g.adjusted[i].y - g.before[i].y, bestLy);
+            }
+        }
+    }
     if (anchor) warm=g.adjusted;
     else {
         warm.resize(count);
@@ -1504,29 +2666,24 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
         const float follow=1.f-std::exp(-std::max(dt,.001f)/kCollarEase),out=1.f-std::exp(-std::max(dt,.001f)/kCollarOut);
         for (size_t i=0;i<count;++i) {
             const auto& bd=binds[i];
-            if (bd.freeWeight>=.6f) continue;
+            if (bd.freeWeight>=.6f || (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
 
             const float drop=bd.tri==RenderBinding::kDirect ? mesh.dropFrac[bd.p0] :
                 mesh.dropFrac[mesh.tris[3*bd.tri]]*bd.w0+mesh.dropFrac[mesh.tris[3*bd.tri+1]]*bd.w1+mesh.dropFrac[mesh.tris[3*bd.tri+2]]*bd.w2;
             if (drop>kBandDrop) continue;
-            const auto& sk=draw.weights[i];
-            V3 a{};
-            float sum=0;
-            for (int k=0;k<4;++k) {
-                const auto b=sk.bone[k];
-                if (sk.w[k]>0 && b<in.boneMatCount) { a+=inv.point(in.boneMats[b].point((*draw.rest)[i]))*sk.w[k]; sum+=sk.w[k]; }
-            }
+            float sum;
+            const V3 a=g.pins.at(draw.weights[i],(*draw.rest)[i],sum);
             if (sum<.95f) continue;
-            a=a/sum;
             auto& q=g.adjusted[i];
 
             const float loose=clamp01(bd.freeWeight/.6f);
             const float reach=scale*(kBandReach*(1.f+3.f*loose)-pass.tucked*(kBandReach*(1.f+3.f*loose)-kTuckReach-(kBandReach-kTuckReach)*std::max(clamp01((drop-.08f)/.14f),loose)));
+            const float room=mesh.drawNear.empty() ? reach : std::min(reach,scale*(kBandReach+(kHoodReach-kBandReach)*mesh.drawNear[i]));
             if (!finite(a) || !finite(q)) continue;
             V3 d=q-a;
             const float l=len(d);
-            if (l>reach) {
-                d*=reach/l;
+            if (l>room) {
+                d*=room/l;
                 ++stats.bandHeld;
                 stats.bandFar=std::max(stats.bandFar,l);
             }
@@ -1536,6 +2693,33 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
 
             q=a+d+(lag-d)*((1.f-clamp01(bd.freeWeight/.6f))*clamp01((kBandDrop-drop)*12.5f));
         }
+    }
+    keepDrape();
+
+    if (!in.manualFit && !pass.drawSheet.empty()) {
+        auto& nrm=g.sheetNormal;
+        nrm.assign(count,V3{});
+        auto faces=[&](const auto& ids) {
+            for (size_t k=0;k+2<ids.size();k+=3) {
+                const unsigned a=weld[ids[k]],b=weld[ids[k+1]],c=weld[ids[k+2]];
+                const V3 f=cross(g.adjusted[b]-g.adjusted[a],g.adjusted[c]-g.adjusted[a]);
+                nrm[a]+=f; nrm[b]+=f; nrm[c]+=f;
+            }
+        };
+        faces(mesh.collarIndices); faces(mesh.contactIndices);
+        g.sum.assign(count,0.f);
+        for (const auto& l:pass.drawSheet) {
+            nrm[l.outer]=unitOr(nrm[l.outer],back);
+            const float over=dot(g.adjusted[l.inner]-g.adjusted[l.outer],nrm[l.outer])+l.gap;
+            if (over<4.f*scale) g.sum[l.outer]=std::max(g.sum[l.outer],over);
+        }
+        g.sheetMove.assign(count,V3{});
+        for (const auto& l:pass.drawSheet) g.sheetMove[l.outer]=nrm[l.outer]*g.sum[l.outer];
+        for (const auto& l:pass.drawSheet) {
+            const V3 d=g.adjusted[l.outer]+g.sheetMove[l.outer]-nrm[l.outer]*l.gap-g.adjusted[l.inner];
+            if (finite(d) && len2(d)<64.f*scale*scale) g.sheetMove[l.inner]=d;
+        }
+        for (size_t i=0;i<count;++i) if (finite(g.sheetMove[weld[i]])) g.adjusted[i]+=g.sheetMove[weld[i]];
     }
 
     auto behind=[&](const ClothMesh::LiningBind& l,float share) {
@@ -1550,44 +2734,206 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
     };
     if (pass.farOut>0.f) for (const auto& l:mesh.panelBinds) behind(l,pass.farOut);
     for (const auto& l:mesh.liningBinds) behind(l,1.f);
+
+    auto& landed=pass.landShift;
+    const bool falling=pass.rise>.01f;
+    if ((falling || in.inAir) && g.before.size()==count) {
+        if (falling && !in.inAir && landed.size()==count) {
+            const float step=kLandSpeed*scale*std::max(dt,.001f)/std::max(pass.rise,.05f);
+            for (size_t i=0;i<count;++i) {
+                const float w=clamp01((binds[i].freeWeight-.5f)*2.5f);
+                if (w<=0.f || !finite(landed[i])) continue;
+                const V3 d=g.adjusted[i]-g.before[i]-landed[i];
+                const float l=len(d);
+                if (l>step) g.adjusted[i]-=d*((1.f-step/l)*w);
+            }
+        }
+        landed.resize(count);
+        for (size_t i=0;i<count;++i) landed[i]=g.adjusted[i]-g.before[i];
+    } else landed.clear();
+
+    if (!mesh.drawHold.empty()) for (size_t i=0;i<count;++i)
+        if (const float h=mesh.drawHold[i]; h>0 && !mesh.drawPart[i]) g.adjusted[i]+=(g.cloth[i]-g.adjusted[i])*h;
     prev=g.adjusted;
-    pass.gearRests.clear();
-    if (!pass.gears.empty() && !draw.wrapped) {
-        thread_local std::vector<int> drawn;
-        drawn.assign(mesh.restPos.size(),-1);
-        for (size_t i=0;i<count;++i) if (binds[i].tri==RenderBinding::kDirect && binds[i].p0<drawn.size()) drawn[binds[i].p0]=int(i);
-        auto rests=[&](int i) { return mesh.freeWeight[binds[i].p0]<.6f || g.adjusted[i].y-g.cloth[i].y<-.5f; };
-        auto add=[&](const V3& q) {
-            if (q.y>0.f || q.z>34.f || !finite(q)) return;
-            float in0,out0,gw;
-            for (const auto& gear:pass.gears) if (gearInnerY(gear,q,0.f,4.f*scale,in0,out0,gw)) { pass.gearRests.push_back(q); return; }
-        };
-        for (size_t t=0;t+2<mesh.tris.size() && pass.gearRests.size()<600;t+=3) {
-            const int a=drawn[mesh.tris[t]],b=drawn[mesh.tris[t+1]],c=drawn[mesh.tris[t+2]];
-            if (a<0 || b<0 || c<0 || !rests(a) || !rests(b) || !rests(c)) continue;
-            const V3 pa=g.adjusted[a],pb=g.adjusted[b],pc=g.adjusted[c];
-            add((pa+pb+pc)/3.f);
-            if (std::max({len2(pb-pa),len2(pc-pb),len2(pa-pc)})<9.f) continue;
-            for (const auto& e:{std::array<V3,2>{pa,pb},{pb,pc},{pc,pa}}) { add(e[0]); add((e[0]+e[1])*.5f); }
+
+    if (pass.tuckUnder && !draw.inner && pass.drawRest.size()==count && in.armour && in.armour->padSides()) {
+        const auto& suit=*in.armour;
+        const auto ease=[](float t) { t=clamp01(t); return t*t*(3.f-2.f*t); };
+        float width[2]{};
+        for (size_t i=0;i<count;++i) {
+            const auto& r=pass.drawRest[i];
+            if (!finite(r) || r.z<4.f || r.z>27.f || r.y>5.f || std::abs(r.x)>37.f ||
+                (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+            width[r.x>0]=std::max(width[r.x>0],std::abs(r.x));
+        }
+        float gather[2]{};
+        for (int j=0;j<2;++j) {
+            const auto& edge=suit.pad[j];
+
+            const float overlap=edge.inner>=9.f ? std::clamp(edge.inner-.85f,9.6f,14.f) : 11.3f;
+            if (edge.outer>0 && width[j]>overlap) gather[j]=std::clamp(overlap/width[j],.42f,1.f);
+        }
+        for (size_t i=0;i<count;++i) {
+            const V3 r=pass.drawRest[i];
+            const float fraction=gather[r.x>0];
+            auto& p=g.adjusted[i];
+            if (!fraction || !finite(r) || !(len2(p)<1e6f && len2(g.cloth[i])<1e6f) || r.z< -34.f || r.z>39.f || std::abs(r.x)>40.f ||
+                (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+            const float x=std::abs(r.x);
+            const float hood=mesh.drawHold.empty() ? 1.f : 1.f-clamp01(mesh.drawHold[i]);
+            const float w=hood*ease((r.z+34.f)/43.f)*ease((39.f-r.z)/11.f);
+            const float side=ease((x-3.f)/10.f);
+            const float seat=ease((r.z-1.f)/13.f)*side;
+            const float neck=ease(x/3.f);
+            const float newX=r.x*fraction+.09f*(p.x-r.x);
+            p.x+=(newX-p.x)*w*neck;
+            p.y+=(r.y-p.y)*seat*w;
+            p.y-=w*ease((-r.y-4.f)/4.f)*ease((16.f-r.z)/12.f)*side*1.25f;
+            p.z+=(r.z-p.z-1.3f*scale)*seat*w;
         }
     }
+
+    if (pass.rise>.01f && !draw.inner && pass.drawRest.size()==count) {
+        struct Band { V3 point{}; float weight=0.f; };
+        struct Section { Band collar,free,next; V3 end{}; float amount=0.f; };
+        Section section[5]{};
+        const auto ease=[](float x) { x=clamp01(x); return x*x*(3.f-2.f*x); };
+        for (size_t i=0;i<count;++i) {
+            const auto r=pass.drawRest[i],p=g.adjusted[i];
+            if (!finite(r) || !(len2(p)<1e6f && len2(g.cloth[i])<1e6f) || r.z< -32.f || r.z>23.f || r.y>-4.f || std::abs(r.x)>29.f ||
+                (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+            const float f=r.x*.1f+2.f;
+            for (int j=std::max(0,int(f));j<=std::min(4,int(f)+1);++j) {
+                const float side=std::max(0.f,1.f-std::abs(f-j));
+                auto add=[&](Band& row,float z,float range) {
+                    const float w=side*std::max(0.f,1.f-std::abs(r.z-z)/range);
+                    row.point+=p*w; row.weight+=w;
+                };
+                add(section[j].collar,18.f,5.f);
+                add(section[j].free,-13.f,7.f);
+                add(section[j].next,-25.f,7.f);
+            }
+        }
+        for (auto& s:section) {
+            if (s.collar.weight<.05f || s.free.weight<.05f || s.next.weight<.05f) continue;
+            const V3 a=s.collar.point*(1.f/s.collar.weight),b=s.free.point*(1.f/s.free.weight);
+            const V3 tangent=s.next.point*(1.f/s.next.weight)-b;
+            s.collar.point=a;
+            s.free.point=b;
+            s.end=unitOr(tangent,back)*std::min(31.f,len(b-a)*1.4f);
+            s.amount=ease((a.y-b.y-5.f)/9.f)*ease((b.z-a.z+23.f)/15.f)*ease(pass.rise);
+        }
+        for (size_t i=0;i<count;++i) {
+            const auto r=pass.drawRest[i];
+            auto& p=g.adjusted[i];
+            if (!finite(r) || !(len2(p)<1e6f && len2(g.cloth[i])<1e6f) || r.z< -13.f || r.z>19.f || r.y>-2.f || std::abs(r.x)>29.f ||
+                (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+            const float hood=mesh.drawHold.empty() ? 1.f : 1.f-clamp01(mesh.drawHold[i]);
+            const float w=hood*ease((-2.f-r.y)/4.f)*ease((19.f-r.z)/9.f)*ease((r.z+13.f)/12.f);
+            if (w<=0.f) continue;
+            const float t=clamp01((18.f-r.z)/31.f),v=1.f-t,f=r.x*.1f+2.f;
+            V3 move{};
+            for (int j=std::max(0,int(f));j<=std::min(4,int(f)+1);++j) {
+                const auto& s=section[j];
+                if (s.amount<=0.f) continue;
+                const V3 a=s.collar.point,b=s.free.point;
+                const V3 start{0.f,-19.f,-17.f};
+                const V3 curve=a+(b-a)*(t*t*(3.f-2.f*t))+(start*v-s.end*t)*(t*v);
+                move+=(curve-p)*(s.amount*std::max(0.f,1.f-std::abs(f-j)));
+            }
+            p.y+=w*.94f*move.y;
+            p.z+=w*.91f*move.z;
+        }
+    }
+
+    const auto sections=std::min({stats.clearanceCount,in.outerGearCount,kMaxOuterGear});
+    if (sections && weld.size()==count) {
+        pass.gearRooms.assign(sections,-1e9f);
+
+        for (int iteration=0;iteration<5;++iteration) {
+            auto& seat=g.request;
+            seat.assign(count,0.f);
+            bool contact=false;
+            for (unsigned k=0;k<sections;++k) {
+                CapeGearSlice slice;
+                auto box=in.outerGear[k];
+                box.half+=V3{.18f,.18f,.18f};
+                if (box.tag!=stats.clearances[k].tag || !slice.load(box,inv,scale)) continue;
+                const float reach=5.f*scale;
+                float best=-reach;
+                const auto visit=[&](const auto& ids) {
+                    for(size_t i=0;i+2<ids.size();i+=3) {
+                        const auto a=ids[i],b=ids[i+1],c=ids[i+2];
+                        if (a>=count || b>=count || c>=count) continue;
+                        const V3 x=g.adjusted[a],y=g.adjusted[b],z=g.adjusted[c];
+                        if (x.y>=0 && y.y>=0 && z.y>=0) continue;
+                        if (!(len2(x)<1e6f && len2(y)<1e6f && len2(z)<1e6f)) continue;
+                        const float needed=slice.room(x,y,z,reach,std::min(best,-.25f*scale));
+                        best=std::max(best,needed);
+                        if (needed<=-.25f*scale) continue;
+                        contact=true;
+                        const float push=std::min(needed+.25f*scale,10.f*scale);
+                        for (const auto v:{weld[a],weld[b],weld[c]}) seat[v]=std::max(seat[v],push);
+                    }
+                };
+                visit(mesh.collarIndices);
+                visit(mesh.contactIndices);
+                if(draw.patches) visit(*draw.patches);
+                if(iteration==0 && best> -reach)pass.gearRooms[k]=best/scale+kGearGap;
+            }
+
+            if (!contact) break;
+            bool moved=false;
+            {
+                for (int repeat=0;repeat<3;++repeat) {
+                    for (const auto& [a,b]:pass.drawPairs) seat[a]=seat[b]=std::max(seat[a],seat[b]);
+                    for (const auto& e:pass.drawEdges) {
+                        const float falloff=e.restLen*.38f;
+                        seat[e.a]=std::max(seat[e.a],seat[e.b]-falloff);
+                        seat[e.b]=std::max(seat[e.b],seat[e.a]-falloff);
+                    }
+                }
+                const bool map=g.rear.size()>=PeltGrid::columns*(PeltGrid::below+PeltGrid::above);
+                for (size_t i=0;i<count;++i) {
+                    const float push=seat[weld[i]];
+                    auto& q=g.adjusted[i];
+                    if (!(push>0.f && q.y< -3.f && q.z<39.f && len2(q)<1e6f) ||
+                        (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+                    const int x=int(q.x+PeltGrid::halfX),z=int(q.z+PeltGrid::below);
+                    float limit=-3.f;
+                    if (map && x>=0 && x<PeltGrid::columns && z>=0 && z<PeltGrid::below+PeltGrid::above) {
+                        const float depth=g.rear[z*PeltGrid::columns+x];
+                        const float hem=clamp01((-q.z-24.f)*.0625f);
+                        const float give=std::clamp(depth-12.f+6.f*hem,0.f,(4.f+8.f*hem)*scale);
+                        limit=std::min(limit,-depth+give-.25f*scale);
+                    }
+                    const float step=std::clamp(limit-q.y,0.f,push);
+                    moved|=step>1e-4f;
+                    q.y+=step;
+                }
+            }
+            if (!moved) break;
+        }
+    }
+    rideHood(g,mesh,draw,in);
     for(size_t i=0;i<count;++i) {
         const auto& b=binds[i];
         const auto delta=g.adjusted[i]-g.cloth[i];
         const float h2=len2(delta);
-        if (!(h2>.000001f) || (g.cloth[i].z>44 && !draw.wrapped)) continue;
+        if (!(h2>.000001f) || (g.cloth[i].z>44 && !draw.wrapped) || (!mesh.drawPart.empty() && mesh.drawPart[i]==ClothMesh::kHoodUp)) continue;
         auto offset=pass.refToSkin.vec(delta);
         if (b.freeWeight<=0) {
             M34 pose{};
+            __m128 rows[3]={_mm_loadu_ps(pose.m[0]),_mm_loadu_ps(pose.m[1]),_mm_loadu_ps(pose.m[2])};
             float sum=0;
             const auto& sk=draw.weights[i];
             for(int k=0;k<4;++k) {
                 if (!(sk.w[k]>0) || sk.bone[k]>=in.boneMatCount || !in.boneMats) continue;
                 sum+=sk.w[k];
                 const auto& m=in.boneMats[sk.bone[k]];
-                for(int r=0;r<3;++r) for(int c=0;c<3;++c)
-                    pose.m[r][c]+=(m.m[r][c]-pose.m[r][c])*(sk.w[k]/sum);
+                for(int r=0;r<3;++r) rows[r]=_mm_add_ps(rows[r],_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(m.m[r]),rows[r]),_mm_set1_ps(sk.w[k]/sum)));
             }
+            for(int r=0;r<3;++r) _mm_storeu_ps(pose.m[r],rows[r]);
             M3 inverse;
             if (sum<.95f || !invertLinear(pose,inverse)) continue;
             offset=inverse.mul(in.spine2World.vec(delta));
@@ -1757,6 +3103,18 @@ void turnNormals(Grid& g,FaceContact& pass,const ClothMesh& mesh,const std::vect
     for (size_t i=0;i<count;++i) if (root[i]!=i) turn[i]=turn[root[i]];
 }
 
+void PosePinned(const ClothMesh& mesh,const PinPose& pins,const M34& refToSkin,
+                const std::vector<BoneSkin4>& weightsOf,const std::vector<V3>* skin,std::vector<V3>& cloth) {
+    const auto& bindings=mesh.shapes[0].verts;
+    for (size_t i=0;i<bindings.size();++i) {
+        if (bindings[i].freeWeight>0) continue;
+        const V3 bind=skin ? (*skin)[i] : refToSkin.point(cloth[i]);
+        float sum;
+        const V3 q=pins.at(weightsOf[i],bind,sum);
+        cloth[i]=sum>.95f ? q : V3{0,0,1e6f};
+    }
+}
+
 void finishDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in,
                    const M34& inv,const MaskPose& draw,StepStats& stats,float dt,const SimParams& p) {
     if (mesh.shapes.empty()) return;
@@ -1776,25 +3134,17 @@ void finishDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
         pass.drawFresh=true;
     }
 
-    for (size_t i=0;i<bindings.size();++i) {
-        if (bindings[i].freeWeight>0) continue;
-        const V3 bind=draw.skin ? (*draw.skin)[i] : pass.refToSkin.point(g.cloth[i]);
-        const auto& weights=draw.weights[i];
-        V3 q{};
-        float sum=0;
-        for(int k=0;k<4;++k) {
-            const auto b=weights.bone[k];
-            const auto w=weights.w[k];
-            if (w>0 && in.boneMats && b<in.boneMatCount) {
-                q+=inv.point(in.boneMats[b].point(bind))*w;
-                sum+=w;
-            }
-        }
-        g.cloth[i]=sum>.95f ? q/sum : V3{0,0,1e6f};
+    g.pins.load(in,inv);
+    PosePinned(mesh,g.pins,pass.refToSkin,draw.weights,draw.skin,g.cloth);
+
+    if (!mesh.drawPart.empty()) {
+        g.hood.resize(bindings.size());
+        for (size_t i=0;i<bindings.size();++i)
+            if (mesh.drawPart[i]) { g.hood[i]=g.cloth[i]; g.cloth[i]={0,0,1e6f}; }
     }
     if (draw.guardBack && p.faceContacts && (in.armour || draw.inner)) {
         g.before=g.cloth;
-        clearBack(g,pass,mesh,in,inv,draw,dt,stats,p.steadyShoulders);
+        clearBack(g,pass,mesh,in,inv,draw,dt,stats,p.steadyShoulders,p.gearMargin);
         turnNormals(g,pass,mesh,draw.patches);
     } else {
         pass.previousFit.clear();
@@ -1802,6 +3152,11 @@ void finishDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
         pass.warmStart.clear();
         pass.shoulderRest.clear();
 
+    }
+    if (pass.keepDrawn) {
+        pass.drawn=g.cloth;
+        if (!mesh.drawPart.empty())
+            for (size_t i=0;i<bindings.size();++i) if (mesh.drawPart[i] && g.cloth[i].z>1e5f) pass.drawn[i]=g.hood[i];
     }
     if (draw.capture) {
         draw.capture->points=g.cloth;
@@ -1888,21 +3243,34 @@ void finishDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
 }
 
 void FaceContact::restGear(const FrameInput& in, const SimParams& p, StepStats& stats) const {
-    M34 inv;
-    if (gearRests.empty() || !invertAffine(in.spine2World,inv)) return;
-    const float scale=uniformScale(inv);
-    const auto n=std::min<std::size_t>(stats.clearanceCount,gears.size());
-    for (std::size_t k=0;k<n;++k) {
-        float room=-1e9f,in0,out0,gw;
-        for (const auto& q:gearRests)
-            if (gearInnerY(gears[k],q,0.f,3.f*scale,in0,out0,gw) && gw>=.3f) room=std::max(room,in0-q.y+kGearGap*scale);
-        auto& need=stats.clearances[k].neededOutward;
-        if (room>-1e8f) need=std::max(need,std::min(room/scale,p.gearMaxOffset));
+    if (!p.outerGearSandwich) return;
+    const auto n=std::min({stats.clearanceCount,in.outerGearCount,kMaxOuterGear});
+    if (gearRooms.size()!=n) return;
+    for (unsigned i=0;i<n;++i) {
+        auto& c=stats.clearances[i];
+        if (c.tag==in.outerGear[i].tag && gearRooms[i]>c.neededOutward)
+            c.neededOutward=std::min(gearRooms[i],p.gearMaxOffset);
     }
 }
 
+void DrawnCape(const ClothMesh& mesh,const std::vector<V3>& pos,const std::vector<V3>& normal,const M34& refToSkin,
+               const FrameInput& in,const std::vector<BoneSkin4>& weights,const std::vector<V3>* skin,std::vector<V3>& out) {
+    out.clear();
+    M34 inv;
+    if (mesh.shapes.empty() || !invertAffine(in.spine2World,inv)) return;
+    const auto n=mesh.shapes[0].verts.size();
+    if (weights.size()!=n || (skin && skin->size()!=n) || pos.size()!=mesh.restPos.size() || normal.size()!=pos.size()) return;
+    thread_local std::vector<V3> nrm,tan;
+    mesh.reconstructShape(0,pos,normal,out,nrm,tan);
+    PinPose pins;
+    pins.load(in,inv);
+    PosePinned(mesh,pins,refToSkin,weights,skin,out);
+}
+
 void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimParams& p, float dt, StepStats& stats, const MaskPose* draw) {
+    gearRooms.clear();
     drawFresh=false;
+    drawn.clear();
     crossings.clear();
     drawShift.clear();
     drawTurn.clear();
@@ -1924,15 +3292,24 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
         drape.clear(); reuseTime=1.f; tuck[0]=tuck[1]=0;
         shellId=id;
         lift.assign(pos.size(),0.f);
+        beltLift.assign(pos.size(),0.f);
     }
+    if (beltLift.size()!=pos.size()) beltLift.assign(pos.size(),0.f);
     need.assign(pos.size(),0.f);
+    beltNeed.assign(pos.size(),0.f);
     thread_local Grid grid;
     const bool projected=draw && draw->guardBack && p.faceContacts && in.armour;
     const bool mapsOnly=projected && !(p.hideClippingArmor && draw->maskArmor);
-    grid.fill(in,inv,std::min(p.gearMargin,.65f)*scale,mapsOnly);
+    if (in.armour && in.hasShell) {
+        const bool fresh=runSurface.lock()!=in.armour;
+        runSurface=in.armour;
+        if (!in.armour->runs.fits(*in.armour) && (fresh || !ownRuns.fits(*in.armour))) ownRuns.cut(*in.armour);
+        if (const auto count=runsOf(*in.armour).count(); fresh || runSeen.size()!=count) runSeen.assign(count,255);
+    }
+    grid.fill(in,inv,*this,std::min(p.gearMargin,.65f)*scale,mapsOnly);
     stats.surfaceFaces=std::uint32_t(grid.faces.size()+(mapsOnly ? (in.armour->indices.size()+in.armour->skirtIndices.size())/3 : 0)+(in.armour && in.hasShell ? in.armour->peltIndices.size()/3 : 0));
     if (!p.faceContacts) {
-        std::fill(lift.begin(),lift.end(),0.f); collarOffset.clear(); reuseTime=1.f;
+        std::fill(lift.begin(),lift.end(),0.f); std::fill(beltLift.begin(),beltLift.end(),0.f); collarOffset.clear(); reuseTime=1.f;
         finishDraw(grid,*this,mesh,in,inv,*draw,stats,dt,p);
         return;
     }
@@ -1992,6 +3369,7 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
             grid.cloth[i]=posed[t[0]]*b.w0+posed[t[1]]*b.w1+posed[t[2]]*b.w2+n*b.normalOff;
         }
     }
+    const bool smoothBelt = mesh.restPos.size() >= 32;
 
     int armourBudget=40000, beltBudget=12000, collarBudget=45000, skirtBudget=26000;
     auto scan=[&](const auto& indices,bool pinned,bool belt,int& budget,bool skirt=false) {
@@ -2007,8 +3385,9 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
             const Bounds box(cloth);
             if (box.hi.y< -70 || len2(box.hi-box.lo)>2500.f) continue;
             if (skirt && (box.lo.z>0 || box.lo.y>1.f)) continue;
-            if (pinned ? (box.hi.z< -8 || box.lo.z>35) : box.lo.y>(belt ? 3.f : 0.f)) continue;
-            V3 dir=pinned ? outward((cloth.p[0]+cloth.p[1]+cloth.p[2])/3.f) : back;
+            if (pinned ? (box.hi.z< -8 || box.lo.z>35) : box.lo.y>0.f) continue;
+            const V3 mid=(cloth.p[0]+cloth.p[1]+cloth.p[2])/3.f;
+            V3 dir=pinned ? outward(mid) : back;
             if (pinned && draping) {
                 V3 avg{};
                 for (int k=0;k<3;++k) {
@@ -2046,7 +3425,10 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
             else ++stats.armourHits;
             auto raise=[&](unsigned k) {
                 if (pinned) grid.request[k]=std::max(grid.request[k],amount);
-                else if (mesh.freeWeight[k]>0) need[k]=std::max(need[k],amount);
+                else if (mesh.freeWeight[k]>0) {
+                    if (belt && smoothBelt) beltNeed[k]=std::max(beltNeed[k],amount);
+                    else need[k]=std::max(need[k],amount);
+                }
             };
             for (int j=0;j<3;++j) {
                 const auto& b=binds[t[j]];
@@ -2071,9 +3453,53 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
         reuseTime=exhausted ? 1.f : 0.f;
     }
     stats.faceBudgetHit=exhausted || grid.faces.size()>=Grid::limit;
+    if (stats.beltHits && smoothBelt) {
+        const std::size_t np = mesh.restPos.size();
+        thread_local std::vector<float> rawBelt, tmpBelt;
+        thread_local std::vector<std::uint16_t> bDeg;
+        rawBelt = beltNeed;
+        const int spreadPasses = (np > 2000) ? 6 : 4;
+        for (int pass=0; pass<spreadPasses; ++pass) {
+            bool changed=false;
+            for (const auto& e:mesh.structEdges) {
+                if (mesh.freeWeight[e.a]<=0 || mesh.freeWeight[e.b]<=0) continue;
+                const float step=.55f*e.restLen;
+                if (beltNeed[e.a]>beltNeed[e.b]+step && beltNeed[e.a]>1.6f*scale) {
+                    beltNeed[e.b]=beltNeed[e.a]-step;
+                    changed=true;
+                } else if (beltNeed[e.b]>beltNeed[e.a]+step && beltNeed[e.b]>1.6f*scale) {
+                    beltNeed[e.a]=beltNeed[e.b]-step;
+                    changed=true;
+                }
+            }
+            if (!changed) break;
+        }
+        bDeg.assign(np, 0);
+        for (const auto& e:mesh.structEdges) {
+            if (mesh.freeWeight[e.a]>0 && mesh.freeWeight[e.b]>0) {
+                ++bDeg[e.a];
+                ++bDeg[e.b];
+            }
+        }
+        for (int pass=0; pass<4; ++pass) {
+            tmpBelt.assign(np, 0.f);
+            for (const auto& e:mesh.structEdges) {
+                if (mesh.freeWeight[e.a]<=0 || mesh.freeWeight[e.b]<=0) continue;
+                tmpBelt[e.a]+=beltNeed[e.b];
+                tmpBelt[e.b]+=beltNeed[e.a];
+            }
+            for (std::size_t i=0; i<np; ++i) {
+                if (mesh.freeWeight[i]<=0 || bDeg[i]==0) continue;
+                const float avg=tmpBelt[i]/float(bDeg[i]);
+                const float next=beltNeed[i]+(avg-beltNeed[i])*.50f;
+                beltNeed[i]=std::max(next, rawBelt[i]);
+            }
+        }
+    }
 
-    if (stats.beltHits || stats.skirtHits) {
-        for (int pass=0;pass<3;++pass) {
+    if ((!smoothBelt && stats.beltHits) || stats.skirtHits) {
+        const int spreadPasses = (stats.beltHits && mesh.restPos.size() > 2000) ? 6 : 3;
+        for (int pass=0;pass<spreadPasses;++pass) {
             bool changed=false;
             for (const auto& e:mesh.structEdges) {
                 if (mesh.freeWeight[e.a]<=0 || mesh.freeWeight[e.b]<=0) continue;
@@ -2089,12 +3515,29 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
             if (!changed) break;
         }
     }
-    const float decay=std::exp(-std::clamp(dt,.001f,.08f)/.040f);
+    const float cDt=std::clamp(dt,.001f,.08f);
+    const float decay=std::exp(-cDt/.050f);
+    const float bIn=1.f-std::exp(-cDt/.055f);
+    const float bOut=1.f-std::exp(-cDt/.140f);
+    const float bDead=.04f*scale;
+    const float bInLim=24.f*scale*cDt;
+    const float bOutLim=14.f*scale*cDt;
     for(std::size_t i=0;i<pos.size();++i) {
         lift[i]=std::max(need[i],lift[i]*decay);
-        if (lift[i]<.001f) {lift[i]=0; continue;}
+        if (lift[i]<.001f) lift[i]=0.f;
+        if (smoothBelt) {
+            float diff=beltNeed[i]-beltLift[i];
+            if (std::fabs(diff)<bDead) diff=0.f;
+            const bool rising=diff>0.f;
+            const float lim=rising ? bInLim : bOutLim;
+            const float step=std::clamp(diff*(rising ? bIn : bOut), -lim, lim);
+            beltLift[i]+=step;
+            if (beltLift[i]<.001f) beltLift[i]=0.f;
+        }
+        const float total=std::max(lift[i], smoothBelt ? beltLift[i] : 0.f);
+        if (total<.001f) continue;
         active=true;
-        pos[i].y-=lift[i];
+        pos[i].y-=total;
     }
     if (collar) {
         auto& req=grid.request;

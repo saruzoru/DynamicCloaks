@@ -108,15 +108,15 @@ private:
     const RE::TESObjectARMO* _armo;
 };
 
-struct ItemKey {
+struct CacheKey {
     const RE::TESForm* item;
     RE::FormID formID;
     int slot;
-    bool operator==(const ItemKey&) const = default;
+    bool operator==(const CacheKey&) const = default;
 };
 
-struct ItemKeyHash {
-    std::size_t operator()(const ItemKey& k) const noexcept {
+struct CacheKeyHash {
+    std::size_t operator()(const CacheKey& k) const noexcept {
         std::uint64_t h = std::uint64_t(reinterpret_cast<std::uintptr_t>(k.item));
         h ^= (std::uint64_t(k.formID) << 21) ^ (std::uint64_t(std::uint32_t(k.slot)) << 55);
         h ^= h >> 33;
@@ -134,17 +134,17 @@ struct ItemAnswers {
 constexpr std::size_t kMaxCachedItems = 4096;
 
 std::mutex g_itemMx;
-std::unordered_map<ItemKey, ItemAnswers, ItemKeyHash> g_items;
+std::unordered_map<CacheKey, ItemAnswers, CacheKeyHash> g_items;
 
 bool Cacheable(const RE::TESForm* item, int slot) { return item && slot >= 0; }
 
-int CachedAnswer(const ItemKey& key, std::int8_t ItemAnswers::*field) {
+int CachedAnswer(const CacheKey& key, std::int8_t ItemAnswers::*field) {
     std::lock_guard lk(g_itemMx);
     const auto it = g_items.find(key);
     return it != g_items.end() ? int(it->second.*field) : -1;
 }
 
-void StoreAnswer(const ItemKey& key, std::int8_t ItemAnswers::*field, bool answer) {
+void StoreAnswer(const CacheKey& key, std::int8_t ItemAnswers::*field, bool answer) {
     std::lock_guard lk(g_itemMx);
     if (g_items.size() >= kMaxCachedItems && !g_items.contains(key)) g_items.clear();
     g_items[key].*field = answer ? std::int8_t(1) : std::int8_t(0);
@@ -222,6 +222,20 @@ bool HasClothBones(RE::BSTriShape* shape) {
     return false;
 }
 
+bool MoreThanACape(const RE::NiSkinInstance* skin, std::uint32_t verts) {
+    auto* data = skin->skinData.get();
+    if (!data || !skin->bones || !data->GetBoneDataAddress(0) || !verts) return false;
+    double limbs = 0;
+    for (std::uint32_t b = 0; b < data->GetBoneCount(); ++b) {
+        const char* bone = skin->bones[b] ? skin->bones[b]->name.c_str() : nullptr;
+        if (!bone || !(Has(bone, " forearm") || Has(bone, " hand ") || Has(bone, " calf ") || Has(bone, " foot "))) continue;
+        const auto* held = data->GetBoneDataBoneVertData(b);
+        if (held) for (std::uint16_t k = 0, n = data->GetBoneDataVerts(b); k < n; ++k)
+            if (held[k].weight > 0.0f && held[k].weight <= 1.0f) limbs += held[k].weight;
+    }
+    return limbs > 0.1 * verts;
+}
+
 bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeName) {
     if (!tri || tri->AsDynamicTriShape()) return false;
     if (tri->GetAppCulled() || tri->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return false;
@@ -231,7 +245,14 @@ bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeNam
     if (!skin || !part || !skin->skinData || part->numPartitions == 0) return false;
     if (!grd.shaderProperty) return false;
     const char* nm = tri->name.c_str();
-    if (dc::layers::referenceBody(nm) || IsExcludedShapeName(nm, cfg)) return false;
+    if (dc::layers::referenceBody(nm) || dc::layers::collisionHelper(nm) || IsExcludedShapeName(nm, cfg)) return false;
+    if (auto* lit = netimmerse_cast<RE::BSLightingShaderProperty*>(grd.shaderProperty.get()); lit && lit->material &&
+        lit->material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
+        if (static_cast<const RE::BSLightingShaderMaterialBase*>(lit->material)->materialAlpha <= 0.0f) return false;
+
+        const auto feature = lit->material->GetFeature();
+        if (feature == RE::BSShaderMaterial::Feature::kFaceGen || feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) return false;
+    }
     if (requireCapeName && !IsCapeShapeName(nm, cfg)) return false;
 
     std::uint32_t totalVerts = part->vertexCount;
@@ -251,7 +272,7 @@ bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeNam
     if (rd.vertexCount > totalVerts) totalVerts = rd.vertexCount;
     if (rd.triangleCount > totalTris) totalTris = rd.triangleCount;
     if (totalVerts < 12 || totalTris < 6) return false;
-    return true;
+    return !requireCapeName || !MoreThanACape(skin, totalVerts);
 }
 
 void CollectShapes(RE::NiAVObject* obj, int depth, const Config& cfg, bool requireCapeName,
@@ -274,7 +295,6 @@ void CollectShapes(RE::NiAVObject* obj, int depth, const Config& cfg, bool requi
 
 void OrderPrimaryFirst(std::vector<RE::BSTriShape*>& shapes) {
     if (shapes.size() <= 1) return;
-
     auto triCountOf = [](RE::BSTriShape* s) -> std::int64_t {
         std::int64_t t = s->GetTrishapeRuntimeData().triangleCount;
         if (auto* skin = s->GetGeometryRuntimeData().skinInstance.get()) {
@@ -290,22 +310,15 @@ void OrderPrimaryFirst(std::vector<RE::BSTriShape*>& shapes) {
     const bool hasHide=std::any_of(shapes.begin(),shapes.end(),[&](auto* shape) {
         return StartsWith(shape->name.c_str(),"thehide") && triCountOf(shape)<=4500;
     });
-    auto score = [&](RE::BSTriShape* s) -> std::int64_t {
+    std::vector<dc::layers::ShapeSize> sizes;
+    sizes.reserve(shapes.size());
+    for (auto* s : shapes) {
         const char* nm = s->name.c_str();
         const bool trim=hasHide && (Has(nm,"furcollar") ||
             (StartsWith(nm,"fur") && nm[3]>='0' && nm[3]<='9'));
-        const bool isShell = trim || Has(nm, "shell") || Has(nm, "fur_") || Has(nm, "furcard");
-        const std::int64_t tc = triCountOf(s);
-
-        if (tc > 4500) return -tc;
-        return (isShell ? 0ll : 1000000ll) + tc;
-    };
-    std::size_t best = 0;
-    std::int64_t bestS = score(shapes[0]);
-    for (std::size_t i = 1; i < shapes.size(); ++i) {
-        const std::int64_t sc = score(shapes[i]);
-        if (sc > bestS) { bestS = sc; best = i; }
+        sizes.push_back({triCountOf(s), trim || Has(nm, "shell") || Has(nm, "fur_") || Has(nm, "furcard")});
     }
+    const std::size_t best = dc::layers::primaryShape(sizes);
     if (best != 0) std::swap(shapes[0], shapes[best]);
 }
 
@@ -327,7 +340,12 @@ void ResetCaches() {
 
 bool IsCloakSlot(int slot) { return slot == kSlotCloakIdx; }
 
-std::string ItemKeyForBlacklist(const RE::TESForm* item) {
+std::string ItemKey(const RE::TESForm* item) {
+    for (int hop = 0; item && hop < 4; ++hop) {
+        const auto* armor = item->As<RE::TESObjectARMO>();
+        if (!armor || !armor->templateArmor || armor->templateArmor == armor) break;
+        item = armor->templateArmor;
+    }
     const auto* file = item ? item->GetFile(0) : nullptr;
     return file ? CloakKey(item->GetFormID(), file->GetFilename(),
                            file->IsLight() && (item->GetFormID() >> 24) == 0xFE) : std::string{};
@@ -335,7 +353,7 @@ std::string ItemKeyForBlacklist(const RE::TESForm* item) {
 
 bool IsCloakItem(RE::TESForm* item, int slot, const Config& cfg) {
     if (!Cacheable(item, slot)) return IsCloakItemUncached(item, slot, cfg);
-    const ItemKey key{item, item->GetFormID(), slot};
+    const CacheKey key{item, item->GetFormID(), slot};
     if (const int known = CachedAnswer(key, &ItemAnswers::cloak); known >= 0) return known != 0;
     const bool answer = IsCloakItemUncached(item, slot, cfg);
     StoreAnswer(key, &ItemAnswers::cloak, answer);
@@ -344,7 +362,7 @@ bool IsCloakItem(RE::TESForm* item, int slot, const Config& cfg) {
 
 bool IsBackpackItem(RE::TESForm* item, int slot, const Config& cfg) {
     if (!Cacheable(item, slot)) return IsBackpackItemUncached(item, slot, cfg);
-    const ItemKey key{item, item->GetFormID(), slot};
+    const CacheKey key{item, item->GetFormID(), slot};
     if (const int known = CachedAnswer(key, &ItemAnswers::backpack); known >= 0) return known != 0;
     const bool answer = IsBackpackItemUncached(item, slot, cfg);
     StoreAnswer(key, &ItemAnswers::backpack, answer);
@@ -352,6 +370,7 @@ bool IsBackpackItem(RE::TESForm* item, int slot, const Config& cfg) {
 }
 
 bool IsCapeShapeName(const char* name, const Config& cfg) {
+    if (Has(name, "kilt") || Has(name, "outfit")) return false;
     if (cfg.notCapeWords.empty() || !name) return HasAny(name, cfg.extraCapeShapes);
 
     std::string rest(name);
@@ -379,6 +398,52 @@ bool IsExcludedShapeName(const char* name, const Config& cfg) {
     return HasAny(name, cfg.excludeShapes);
 }
 
+namespace {
+void MeshPrint(RE::NiAVObject* obj, int depth, std::uint64_t& h) {
+    if (!obj || depth > 16) return;
+    const auto mix = [&h](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    if (auto* tri = obj->AsTriShape()) {
+        if (depth > 0) for (const char* c = tri->name.c_str(); c && *c; ++c) mix(static_cast<unsigned char>(*c));
+        const auto* skin = tri->GetGeometryRuntimeData().skinInstance.get();
+        const auto* part = skin ? skin->skinPartition.get() : nullptr;
+        mix(part ? part->vertexCount : tri->GetTrishapeRuntimeData().vertexCount);
+        return;
+    }
+    if (auto* node = obj->AsNode()) {
+        for (auto& ch : node->GetChildren()) MeshPrint(ch.get(), depth + 1, h);
+    }
+}
+
+}
+
+int HideSecondCopies(RE::Actor* actor, const Config& cfg) {
+    const auto* biped = actor ? actor->GetBiped(false).get() : nullptr;
+    if (!biped) return 0;
+    std::array<dc::layers::WornPart, std::size_t(RE::BIPED_OBJECT::kEditorTotal)> worn{};
+    std::size_t n = 0;
+    for (int s = 0; s < int(RE::BIPED_OBJECT::kEditorTotal); ++s) {
+        if (s == int(RE::BIPED_OBJECT::kBody)) continue;
+        const auto& bo = biped->objects[s];
+        auto* part = bo.partClone.get();
+        if (!part || !bo.item || !IsCloakItem(bo.item, s, cfg)) continue;
+        worn[n++] = {bo.item, part, 0, part->GetAppCulled()};
+    }
+    if (n < 2) return 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint64_t h = 14695981039346656037ull;
+        MeshPrint(static_cast<RE::NiAVObject*>(const_cast<void*>(worn[i].part)), 0, h);
+        worn[i].print = h;
+    }
+    const auto hide = dc::layers::secondCopies({worn.data(), n});
+    int hidden = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(hide >> i & 1)) continue;
+        static_cast<RE::NiAVObject*>(const_cast<void*>(worn[i].part))->SetAppCulled(true);
+        ++hidden;
+    }
+    return hidden;
+}
+
 void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& out) {
     out.clear();
     if (!actor) return;
@@ -397,10 +462,25 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
 
     std::vector<RE::BSTriShape*> shapes;
 
-    const auto blocked = [&](const RE::TESForm* item) {
-        if (cfg.blacklist.empty()) return false;
-        const auto key = ItemKeyForBlacklist(item);
-        return !key.empty() && std::find(cfg.blacklist.begin(), cfg.blacklist.end(), key) != cfg.blacklist.end();
+    const auto armourKey = ItemKey(biped->objects[int(RE::BIPED_OBJECT::kBody)].item);
+    const auto setupOf = [&](const RE::TESForm* item) -> const Setup& {
+        return SetupFor(cfg, ItemKey(item), armourKey);
+    };
+
+    const auto fitKey = [](const Setup& set) {
+        std::uint64_t h = 0;
+        if (set.mode == CapeMode::NoFit) h ^= 0x5E1D8C6A27F3904Bull;
+        if (set.mode == CapeMode::Full && set.tuckUnder) h ^= 0x8994D93AEDC9E419ull;
+        if (set.hideCollar) h ^= 0x77B2815C1E4F306Dull;
+        if (set.hideCape) h ^= 0xC15A09C3EB71F825ull;
+        if (!set.bodyShell) h ^= 0x2F41A8B3C6D91E5Bull;
+        if (!set.useSingleWeightFits) h ^= 0x04AC9D21BC565D4Dull;
+        if (set.closeCapeHoles) h ^= 0x970030E13A85ACD1ull;
+        if (set.meshSubdivide > 0) h ^= (0x6B43A9E21F05D78Bull * std::uint64_t(std::clamp(set.meshSubdivide, 0, 3)));
+        if (set.sim.hideCapeAtNeck) h ^= 0xDD17A54D0254DFCCull;
+        if (set.mode == CapeMode::Full && set.fit.any())
+            for (const float v : set.fit.v) h = (h ^ std::bit_cast<std::uint32_t>(v)) * 1099511628211ull + 1;
+        return h;
     };
 
     bool blockedOuter = false;
@@ -411,7 +491,9 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         auto* part = bo.partClone.get();
         if (!part) continue;
         if (!IsCloakItem(bo.item, s, cfg)) continue;
-        if (blocked(bo.item)) { blockedOuter = true; continue; }
+        if (part->GetAppCulled()) continue;
+        const auto& set = setupOf(bo.item);
+        if (set.mode == CapeMode::Off) { blockedOuter = true; continue; }
         if (!firstSighting(part)) continue;
 
         bool sawHdt = false;
@@ -444,6 +526,7 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
                       ? std::string(bo.item->GetName())
                       : std::string(shapes[0]->name.c_str());
         g.item = bo.item;
+        g.set = set;
         for (auto* sh : shapes) g.shapes.emplace_back(sh);
         out.push_back(std::move(g));
     }
@@ -452,10 +535,7 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         shapes.clear();
         for (const auto& p : g.shapes) shapes.push_back(p.get());
         g.key = HashGroup(g.bipedSlot, shapes);
-
-        if (!cfg.useSingleWeightFits) g.key ^= 0x04AC9D21BC565D4Dull;
-        if (cfg.closeCapeHoles) g.key ^= 0x970030E13A85ACD1ull;
-        if (cfg.sim.hideCapeAtNeck) g.key ^= 0xDD17A54D0254DFCCull;
+        g.key ^= fitKey(g.set);
 
         const auto& body=biped->objects[int(RE::BIPED_OBJECT::kBody)];
         g.key ^= reinterpret_cast<std::uintptr_t>(body.partClone.get())*1099511628211ull;
@@ -466,7 +546,8 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
     if (cfg.builtInCapes) {
         constexpr int kBodyIdx = static_cast<int>(RE::BIPED_OBJECT::kBody);
         const auto& bo = biped->objects[kBodyIdx];
-        if (blocked(bo.item)) return;
+        const auto& set = setupOf(bo.item);
+        if (set.mode == CapeMode::Off) return;
         if (auto* part = bo.partClone.get(); part && firstSighting(part)) {
             bool sawHdt = false;
             shapes.clear();
@@ -478,19 +559,32 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
                     CloakGroup g;
                     g.bipedSlot = kBodyIdx;
                     g.builtIn = true;
+                    g.set = set;
                     g.hasSMP = sawHdt;
                     g.label = std::string(shapes[0]->name.c_str()) + " (built-in)";
                     g.layered = blockedOuter || std::any_of(out.begin(), out.end(), [](const CloakGroup& o) { return !o.builtIn; });
 
-                    if (g.layered && g.hasSMP && cfg.bodyShell && (cfg.sim.faceContacts || cfg.sim.hideClippingArmor)) return;
+                    if (g.layered && g.hasSMP && set.bodyShell && (set.sim.faceContacts || AnyHide(cfg))) return;
                     g.key = HashGroup(kBodyIdx, shapes) ^ (g.layered ? 0x9E3779B97F4A7C15ull : 0ull);
-                    if (cfg.sim.hideCapeAtNeck) g.key ^= 0xDD17A54D0254DFCCull;
+                    g.key ^= fitKey(g.set);
                     for (auto* sh : shapes) g.shapes.emplace_back(sh);
                     out.push_back(std::move(g));
                 }
             }
         }
     }
+}
+
+bool ModelCape(RE::NiAVObject* model, bool builtIn, const Config& cfg, CloakGroup& out) {
+    std::vector<RE::BSTriShape*> shapes;
+    bool sawHdt = false;
+    CollectShapes(model, 0, cfg, builtIn, sawHdt, shapes);
+    if (shapes.empty()) return false;
+    OrderPrimaryFirst(shapes);
+    out.hasSMP |= sawHdt;
+    out.builtIn = builtIn;
+    for (auto* s : shapes) out.shapes.emplace_back(s);
+    return true;
 }
 
 }

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 #pragma once
+#include <algorithm>
+#include <limits>
+#include <string>
 #include <string_view>
 #include <cstdint>
 #include <span>
@@ -20,6 +23,48 @@ inline bool referenceBody(const char* name) {
         return suffix.empty() || suffix=="_0" || suffix=="_1";
     };
     return is("3ba") || is("3bbb") || is("cbbe") || is("himbo");
+}
+
+inline bool collisionHelper(const char* name) {
+    if (!name) return false;
+    std::string s{name};
+    for (char& c:s) if (c>='A' && c<='Z') c=char(c+('a'-'A'));
+    return s.starts_with("cc_col") || s.starts_with("virtual") || s.find("collision")!=s.npos ||
+           s.find("collider")!=s.npos;
+}
+
+struct ShapeSize { std::int64_t tris; bool trim; };
+inline std::size_t primaryShape(std::span<const ShapeSize> shapes) {
+    constexpr std::int64_t kDense=4500,kLeastShare=12;
+    std::int64_t most=0;
+    for (const auto& s:shapes) if (!s.trim) most=std::max(most,s.tris);
+    std::size_t best=0;
+    std::int64_t bestScore=std::numeric_limits<std::int64_t>::min();
+    for (std::size_t i=0;i<shapes.size();++i) {
+        const auto& s=shapes[i];
+        std::int64_t score=0;
+        if (s.trim) score=s.tris>kDense ? -2000000-s.tris : s.tris;
+        else if (s.tris*kLeastShare<most) score=-1000000+s.tris;
+        else score=s.tris>kDense ? 1000000-s.tris : 2000000+s.tris;
+        if (score>bestScore) { bestScore=score; best=i; }
+    }
+    return best;
+}
+
+struct WornPart { const void* item; const void* part; std::uint64_t print; bool hidden; };
+inline std::uint64_t secondCopies(std::span<const WornPart> worn) {
+    std::uint64_t hide=0;
+    for (std::size_t i=1;i<worn.size() && i<64;++i) {
+        const auto& w=worn[i];
+        if (!w.item || !w.part || w.hidden) continue;
+        for (std::size_t j=0;j<i;++j) {
+            const auto& k=worn[j];
+            if (k.hidden || (hide>>j&1) || k.item!=w.item || !k.part || k.part==w.part || k.print!=w.print) continue;
+            hide|=1ull<<i;
+            break;
+        }
+    }
+    return hide;
 }
 
 inline std::uint32_t previousCloak(std::span<const std::uint32_t> events,

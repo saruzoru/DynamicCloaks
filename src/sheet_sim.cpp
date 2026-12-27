@@ -5,11 +5,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace dc {
 namespace {
-constexpr float kColSpacing = 7.0f;
-constexpr float kRowSpacing = 7.0f;
+constexpr float kColSpacing = 5.5f;
+constexpr float kRowSpacing = 5.5f;
 constexpr float kMaxVertPush = 14.0f;
 constexpr float kTuckDeep = 5.0f;
 
@@ -37,11 +38,12 @@ bool SheetSim::init(const ClothMesh* mesh) {
     const std::size_t n = mesh->restPos.size();
     if (n < 8 || mesh->freeWeight.size() != n) return false;
 
-    float x0 = 1e30f, x1 = -1e30f, zTop = -1e30f, zBot = 1e30f;
+    float x0 = 1e30f, x1 = -1e30f, zTop = -1e30f, zBot = 1e30f, zCollarTop = -1e30f;
     std::size_t freeN = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (mesh->freeWeight[i] <= 0.0f) continue;
         const V3& p = mesh->restPos[i];
+        if (mesh->isCloth(i) && mesh->freeWeight[i] <= 0.0f) zCollarTop = std::max(zCollarTop, p.z);
+        if (mesh->freeWeight[i] <= 0.0f) continue;
         x0 = std::min(x0, p.x);
         x1 = std::max(x1, p.x);
         zTop = std::max(zTop, p.z);
@@ -49,11 +51,16 @@ bool SheetSim::init(const ClothMesh* mesh) {
         ++freeN;
     }
     if (freeN < 6) return false;
-    const float W = std::max(x1 - x0, 1.0f), H = zTop - zBot;
-    if (!(H > 6.0f)) return false;
+    const float W = std::max(x1 - x0, 1.0f);
+    if (!(zTop - zBot > 6.0f)) return false;
 
-    cols_ = std::size_t(std::clamp(int(std::lround(W / kColSpacing)) + 1, 3, 9));
-    rows_ = std::size_t(std::clamp(int(std::lround(H / kRowSpacing)) + 1, 4, 14));
+    cols_ = std::size_t(std::clamp(int(std::lround(W / kColSpacing)) + 1, 3, 11));
+    rows_ = std::size_t(std::clamp(int(std::lround((zTop - zBot) / kRowSpacing)) + 1, 4, 16));
+    if (zCollarTop > zTop) {
+        const float dzEst = (zTop - zBot) / float(rows_ - 1);
+        zTop = std::min(zCollarTop, zTop + 0.5f * dzEst);
+    }
+    const float H = zTop - zBot;
     const float dx = W / float(cols_ - 1), dz = H / float(rows_ - 1);
 
     std::vector<V3> rest(cols_ * rows_);
@@ -64,6 +71,7 @@ bool SheetSim::init(const ClothMesh* mesh) {
             const float gx = x0 + dx * float(k), gz = zTop - dz * float(r);
             float wSum = 0.0f, ySum = 0.0f, bestD = 1e30f, bestY = 0.0f;
             for (std::size_t i = 0; i < n; ++i) {
+                if (!mesh->isCloth(i)) continue;
                 const V3& p = mesh->restPos[i];
                 const float d2 = (p.x - gx) * (p.x - gx) + (p.z - gz) * (p.z - gz);
                 if (d2 < bestD) {
@@ -106,7 +114,7 @@ bool SheetSim::init(const ClothMesh* mesh) {
 
     lowPinned_ = 0;
     for (std::size_t i = 0; i < n; ++i)
-        if (mesh->freeWeight[i] <= 0.0f && mesh->restPos[i].z < zTop - 0.35f * H) ++lowPinned_;
+        if (mesh->freeWeight[i] <= 0.0f && mesh->restPos[i].z < zTop - 0.35f * H && mesh->isCloth(i)) ++lowPinned_;
     grid_.allowLift(lowPinned_ == 0);
 
     bind_.resize(n);
@@ -142,6 +150,10 @@ bool SheetSim::init(const ClothMesh* mesh) {
     norm_ = mesh->restNormal;
     if (norm_.size() != n) norm_.assign(n, V3{0, -1, 0});
     push_.assign(n, V3{});
+    hipPush_.assign(n, V3{});
+    hpWant_.assign(n, V3{});
+    hpTmp_.assign(n, V3{});
+    hpFloor_.assign(n, 0.0f);
     for (int k = 0; k < 2; ++k) {
         hFin_[k].assign(n, V3{});
         hGear_[k].assign(n, V3{});
@@ -165,6 +177,9 @@ void SheetSim::reset() {
     grid_.reset();
     out_ = mesh_->restPos;
     std::fill(push_.begin(), push_.end(), V3{});
+    std::fill(hipPush_.begin(), hipPush_.end(), V3{});
+    std::fill(hpWant_.begin(), hpWant_.end(), V3{});
+    std::fill(hpFloor_.begin(), hpFloor_.end(), 0.0f);
     std::fill(hHeld_.begin(), hHeld_.end(), std::uint8_t(0));
     first_ = true;
 }
@@ -184,7 +199,13 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
     {
         const auto& gr = grid_.restPositions();
         node_.resize(gr.size());
-        for (std::size_t k = 0; k < gr.size(); ++k) node_[k] = pose_[k].point(gr[k]);
+        turn_.resize(gr.size() * 4);
+        for (std::size_t k = 0; k < gr.size(); ++k) {
+            const auto& m = pose_[k].m;
+            const V3 at = node_[k] = pose_[k].point(gr[k]);
+            for (int c = 0; c < 3; ++c) turn_[k * 4 + c] = _mm_set_ps(0.0f, m[2][c], m[1][c], m[0][c]);
+            turn_[k * 4 + 3] = _mm_set_ps(0.0f, at.z, at.y, at.x);
+        }
     }
 
     TorsoShell::Frame shellFrame{};
@@ -216,6 +237,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
             collarMoved_ = 0;
             std::size_t deep = 0, pins = 0;
             for (std::size_t i = 0; i < n; ++i) {
+                if (!mesh_->isCloth(i)) { collarOff_[i] = {}; continue; }
                 V3 off{};
                 if (mesh_->freeWeight[i] < 1.0f) {
                     V3 q = mesh_->restPos[i], cn{};
@@ -246,6 +268,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
                     }
                 }
                 if (mesh_->freeWeight[i] <= 0.0f) ++pins;
+                if (!mesh_->hold.empty()) off *= 1.0f - mesh_->hold[i];
                 collarOff_[i] = off;
             }
 
@@ -291,43 +314,43 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
     const float armRoom = (p.limbMargin + 2.5f) * invS;
     const float legRoom = p.limbMargin * invS;
 
-    struct HipBox { V3 c, ax[3]; float lim[3]; V3 out; };
-    HipBox hips[kMaxHipGear];
-    std::uint32_t nHip = 0;
-    for (std::uint32_t g = 0; g < std::min(in.hipGearCount, kMaxHipGear); ++g) {
-        const OuterGearBox& hb = in.hipGear[g];
-        HipBox hp;
-        hp.c = invRef.point(hb.c);
-        if (!finite(hp.c)) continue;
-        for (int k = 0; k < 3; ++k) hp.ax[k] = unitOr(invRef.vec(hb.ax[k]), V3{k == 0 ? 1.0f : 0.0f, k == 1 ? 1.0f : 0.0f, k == 2 ? 1.0f : 0.0f});
-        const float pad = (p.gearMargin + 0.6f) * invS;
-        hp.lim[0] = std::max(hb.half.x * invS, 0.25f) + pad;
-        hp.lim[1] = std::max(hb.half.y * invS, 0.25f) + pad;
-        hp.lim[2] = std::max(hb.half.z * invS, 0.25f) + pad;
-        hp.out = {0,-1,0};
-        hips[nHip++] = hp;
-    }
+    HipCapsule hipCaps[kMaxHipGear];
+    const std::uint32_t nHip = buildHipCapsules(in.hipGear, in.hipGearCount, invRef, invS,
+                                                (std::min(p.gearMargin, 0.75f) + 0.95f) * invS, 7.0f * invS,
+                                                hipCaps, kMaxHipGear);
 
     const V3 upB = unitOr(invRef.vec(V3{0.0f, 0.0f, 1.0f}), V3{0.0f, 0.0f, 1.0f});
+    const bool actorInWater = (in.waterZ > -1e29f) && (in.spine2World.m[2][3] < in.waterZ + 28.0f);
     const bool live = mesh_->hasLiveSkin && in.boneMats && in.boneMatCount > 0;
-    const float ease = first_ ? 1.0f : 1.0f - std::exp(-std::clamp(dt, 1e-4f, 0.05f) / kPushSmooth);
+    const float clampedDt = std::clamp(dt, 1e-4f, 0.05f);
+    const float ease = first_ ? 1.0f : 1.0f - std::exp(-clampedDt / kPushSmooth);
+    const float hipInEase = first_ ? 1.0f : 1.0f - std::exp(-clampedDt / 0.055f);
+    const float hipOutEase = first_ ? 1.0f : 1.0f - std::exp(-clampedDt / 0.110f);
     const float maxPush = kMaxVertPush * invS;
     const float clampZ = grid_.spineZ() + clampHeight(p.shoulderClampHeight);
     std::uint32_t touching = 0;
+    bool anyHip = false;
     for (std::size_t i = 0; i < n; ++i) {
         const float fw = mesh_->freeWeight[i];
         const V3& rest = mesh_->restPos[i];
         if (fw <= 0.0f) {
             out_[i] = rest + collarOff_[i];
+            hpWant_[i] = {};
+            hpFloor_[i] = 0.0f;
             continue;
         }
         const Bind& b = bind_[i];
 
-        V3 sheet{};
-        const V3& det = detail_[i];
+        const __m128 dx = _mm_set1_ps(detail_[i].x), dy = _mm_set1_ps(detail_[i].y), dz = _mm_set1_ps(detail_[i].z);
+        __m128 sum = _mm_setzero_ps();
         for (int k = 0; k < 16; ++k) {
-            if (b.w[k] > 1e-5f) sheet += (node_[b.n[k]] + pose_[b.n[k]].vec(det)) * b.w[k];
+            if (!(b.w[k] > 1e-5f)) continue;
+            const __m128* t = &turn_[std::size_t(b.n[k]) * 4];
+            const __m128 off = _mm_add_ps(_mm_add_ps(_mm_mul_ps(t[0], dx), _mm_mul_ps(t[1], dy)), _mm_mul_ps(t[2], dz));
+            sum = _mm_add_ps(sum, _mm_mul_ps(_mm_add_ps(t[3], off), _mm_set1_ps(b.w[k])));
         }
+        V3 sheet;
+        std::memcpy(&sheet, &sum, sizeof(V3));
         V3 base = sheet;
         V3 home = rest;
         if (fw < 1.0f) {
@@ -347,13 +370,9 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
                 }
             }
             pin += collarOff_[i];
-            base = pin + (sheet - pin) * fw;
-            home = pin + (rest - pin) * fw;
-        }
-
-        if (p.steadyShoulders) {
-            const float motion = shoulderMotion(rest.z - clampZ);
-            if (motion < 1.0f) base = home + (base - home) * motion;
+            const float sfw = fw * fw * fw * (fw * (fw * 6.0f - 15.0f) + 10.0f);
+            base = pin + (sheet - pin) * sfw;
+            home = pin + (rest - pin) * sfw;
         }
 
         V3 x = base;
@@ -419,30 +438,34 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
             const float R = c.r + (c.arm ? armRoom : legRoom), d2 = dot(d, d);
             if (d2 >= R * R) continue;
             const float dl = std::sqrt(d2);
-            fin += (dl > 1e-5f ? d * (1.0f / dl) : V3{0.0f, -1.0f, 0.0f}) * std::min(R - dl, maxPush);
+            V3 nrm = dl > 1e-5f ? d * (1.0f / dl) : V3{0.0f, -1.0f, 0.0f};
+            if (actorInWater && nrm.y > 0.05f) {
+                nrm = unitOr({nrm.x, -std::max(std::fabs(nrm.y), 0.35f), nrm.z}, {0.0f, -1.0f, 0.0f});
+            }
+            fin += nrm * std::min(R - dl, maxPush);
             ++touching;
         }
 
-        for (std::uint32_t hI = 0; hI < nHip; ++hI) {
-            const HipBox& hb = hips[hI];
-            const V3 rel = fin - hb.c;
-            float u[3];
-            bool inside = true;
-            for (int k = 0; k < 3 && inside; ++k) {
-                u[k] = dot(rel, hb.ax[k]);
-                inside = std::fabs(u[k]) < hb.lim[k];
+        V3 hpW{};
+        float hpFl = 0.0f;
+        if (nHip > 0) {
+            float bestLiftY = 0.0f, bestCoreY = 0.0f, bestPushX = 0.0f;
+            for (std::uint32_t hI = 0; hI < nHip; ++hI) {
+                float ly = 0.0f, cy = 0.0f, px = 0.0f;
+                if (drapeOverHipCapsule(fin, rest, hipCaps[hI], invS, ly, cy, px)) {
+                    if (ly > bestLiftY) { bestLiftY = ly; bestPushX = px; }
+                    if (cy > bestCoreY) bestCoreY = cy;
+                }
             }
-            if (!inside) continue;
-            float t = 1e30f;
-            for (int k = 0; k < 3; ++k) {
-                const float o = dot(hb.out, hb.ax[k]);
-                if (std::fabs(o) < 1e-4f) continue;
-                t = std::min(t, ((o > 0.0f ? hb.lim[k] : -hb.lim[k]) - u[k]) / o);
+            if (bestLiftY > 0.0f) {
+                hpW = {bestPushX, -bestLiftY, 0.0f};
+                hpFl = bestCoreY;
+                ++touching;
+                anyHip = true;
             }
-            if (!(t > 0.0f) || t > 1e29f) continue;
-            fin.y -= std::min(t, maxPush);
-            ++touching;
         }
+        hpWant_[i] = hpW;
+        hpFloor_[i] = hpFl;
 
         if (in.manualFit && (in.tuckSides & (rest.x<0 ? 2u : 4u))) fin=base+(fin-base)*clamp01((-rest.z+1.f)*.125f);
         out_[i] = finite(fin) ? fin : rest;
@@ -462,6 +485,97 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
             if (hHeld_[i] < 2) ++hHeld_[i];
         } else {
             hHeld_[i] = 0;
+        }
+    }
+    if (nHip > 0) {
+        hpTmp_.assign(n, V3{});
+        for (const auto& e : mesh_->structEdges) {
+            if (mesh_->freeWeight[e.a] <= 0.0f || mesh_->freeWeight[e.b] <= 0.0f) continue;
+            const V3 midFin = (out_[e.a] + out_[e.b]) * 0.5f;
+            const V3 midRest = (mesh_->restPos[e.a] + mesh_->restPos[e.b]) * 0.5f;
+            float bestLiftY = 0.0f, bestCoreY = 0.0f, bestPushX = 0.0f;
+            for (std::uint32_t hI = 0; hI < nHip; ++hI) {
+                float ly = 0.0f, cy = 0.0f, px = 0.0f;
+                if (drapeOverHipCapsule(midFin, midRest, hipCaps[hI], invS, ly, cy, px)) {
+                    if (ly > bestLiftY) { bestLiftY = ly; bestPushX = px; }
+                    if (cy > bestCoreY) bestCoreY = cy;
+                }
+            }
+            if (bestLiftY > 0.0f) {
+                const float avgLift = 0.5f * (-hpWant_[e.a].y - hpWant_[e.b].y);
+                if (bestLiftY > avgLift) {
+                    const float boost = bestLiftY - avgLift;
+                    hpTmp_[e.a].y = std::max(hpTmp_[e.a].y, boost);
+                    hpTmp_[e.b].y = std::max(hpTmp_[e.b].y, boost);
+                }
+                const float pushHalf = bestPushX * 0.5f;
+                if (std::fabs(pushHalf) > std::fabs(hpTmp_[e.a].x)) hpTmp_[e.a].x = pushHalf;
+                if (std::fabs(pushHalf) > std::fabs(hpTmp_[e.b].x)) hpTmp_[e.b].x = pushHalf;
+                anyHip = true;
+            }
+            if (bestCoreY > 0.0f) {
+                const float avgFloor = 0.5f * (hpFloor_[e.a] + hpFloor_[e.b]);
+                if (bestCoreY > avgFloor) {
+                    const float fb = bestCoreY - avgFloor;
+                    hpTmp_[e.a].z = std::max(hpTmp_[e.a].z, fb);
+                    hpTmp_[e.b].z = std::max(hpTmp_[e.b].z, fb);
+                }
+            }
+        }
+        if (anyHip) {
+            const float maxDrape = 18.0f * invS;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (mesh_->freeWeight[i] <= 0.0f) continue;
+                if (hpTmp_[i].y > 0.0f) hpWant_[i].y = std::max(hpWant_[i].y - hpTmp_[i].y, -maxDrape);
+                if (std::fabs(hpTmp_[i].x) > std::fabs(hpWant_[i].x)) hpWant_[i].x = hpTmp_[i].x;
+                if (hpTmp_[i].z > 0.0f) hpFloor_[i] = std::min(hpFloor_[i] + hpTmp_[i].z, maxDrape);
+            }
+        }
+    }
+    if (anyHip) {
+        const int smoothPasses = (n > 2500) ? 10 : (n > 1000) ? 8 : 6;
+        thread_local std::vector<std::uint16_t> deg;
+        deg.assign(n, 0);
+        for (const auto& e : mesh_->structEdges) {
+            if (mesh_->freeWeight[e.a] > 0.0f && mesh_->freeWeight[e.b] > 0.0f) {
+                ++deg[e.a];
+                ++deg[e.b];
+            }
+        }
+        for (int pass = 0; pass < smoothPasses; ++pass) {
+            hpTmp_.assign(n, V3{});
+            for (const auto& e : mesh_->structEdges) {
+                if (mesh_->freeWeight[e.a] <= 0.0f || mesh_->freeWeight[e.b] <= 0.0f) continue;
+                hpTmp_[e.a] += hpWant_[e.b];
+                hpTmp_[e.b] += hpWant_[e.a];
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (mesh_->freeWeight[i] <= 0.0f || deg[i] == 0) continue;
+                const V3 avg = hpTmp_[i] * (1.0f / float(deg[i]));
+                V3 next = hpWant_[i] + (avg - hpWant_[i]) * 0.55f;
+                if (-next.y < hpFloor_[i]) next.y = -hpFloor_[i];
+                hpWant_[i] = next;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (mesh_->freeWeight[i] <= 0.0f) continue;
+        const V3& want = hpWant_[i];
+        if (!anyHip && len2(hipPush_[i]) < 1e-8f) continue;
+        const bool growing = len2(want) > len2(hipPush_[i]);
+        V3 diff = want - hipPush_[i];
+        if (!first_ && len2(diff) < (0.06f * invS) * (0.06f * invS)) diff = {};
+        V3 step = diff * (growing ? hipInEase : hipOutEase);
+        const float stepLim = (growing ? 32.0f : 18.0f) * invS * clampedDt;
+        const float sl = len(step);
+        if (!first_ && sl > stepLim && sl > 1e-6f) step *= stepLim / sl;
+        hipPush_[i] += step;
+        V3 add = hipPush_[i];
+        const V3& rest = mesh_->restPos[i];
+        if (in.manualFit && (in.tuckSides & (rest.x < 0 ? 2u : 4u))) add *= clamp01((-rest.z + 1.0f) * 0.125f);
+        if (finite(add)) {
+            out_[i] += add;
+            if (hHeld_[i]) hFin_[0][i] = out_[i];
         }
     }
 

@@ -3,9 +3,12 @@
 
 #include "pch.h"
 #include "world.h"
+#include "preview_game.h"
+#include "wet_time.h"
 
 #include <cctype>
 #include <string_view>
+#include <utility>
 
 namespace dcp::world {
 namespace {
@@ -375,6 +378,7 @@ float ScanHeat(RE::PlayerCharacter* player, float radius) {
 }
 
 float g_heatAge = 99.0f, g_heatVal = 0.0f;
+dc::GameTimeTracker g_clock;
 
 }
 
@@ -388,9 +392,12 @@ void RegisterEvents() {
 void ResetCaches() {
     std::lock_guard lk(g_fireMx);
     g_fireCache.clear();
+    g_clock.reset();
+    g_skyWhole = false;
+    g_heatAge = 99.0f;
 }
 
-void UpdateGlobal(RE::PlayerCharacter* player, float dt, const Config&, GlobalEnv& out) {
+void UpdateGlobal(RE::PlayerCharacter* player, float dt, const Config& cfg, GlobalEnv& out) {
     out.windWorld = WeatherWind(player);
     out.windSpeed = dc::len(out.windWorld);
     float snow = 0.0f;
@@ -399,6 +406,17 @@ void UpdateGlobal(RE::PlayerCharacter* player, float dt, const Config&, GlobalEn
     const float effRain = out.rainIntensity * (1.0f - 0.75f * snow);
     out.raining = effRain > 0.02f;
     out.rainIntensity = effRain;
+
+    out.timeSkipSeconds = 0.0f;
+    if (auto* cal = RE::Calendar::GetSingleton(); cal && cal->gameDaysPassed && cal->gameHour) {
+        const float ts = cal->timeScale ? cal->timeScale->value : 20.0f;
+        out.timeSkipSeconds = g_clock.step(cal->gameDaysPassed->value, cal->gameHour->value, ts, dt);
+    }
+    if (out.timeSkipSeconds > 0.0f) {
+        g_skyWhole = false;
+        g_heatAge = 99.0f;
+        if (cfg.logVerbose) spdlog::info("world: game time skipped +{:.0f}s eq", out.timeSkipSeconds);
+    }
 
     out.skyExposure = UpdateSkyExposure(player, dt, out.raining);
 
@@ -412,30 +430,39 @@ void UpdateGlobal(RE::PlayerCharacter* player, float dt, const Config&, GlobalEn
 
 float UpdateActorWetness(RE::Actor* actor, bool isPlayer, ActorEnvCache& cache, float dt,
                          float underwaterShare, const GlobalEnv& env, const Config& cfg) {
+    const float skip = std::exchange(cache.pendingWetSkip, 0.0f);
     if (!cfg.wetness || !actor) {
         cache.wetness = 0.0f;
         return 0.0f;
     }
-    dt = std::clamp(dt, 0.0f, 0.1f);
-
-    if (underwaterShare > 0.05f) {
-        const float target = std::clamp(underwaterShare * 1.4f, 0.0f, 1.0f);
-        if (cache.wetness < target) {
-            cache.wetness = std::min(target, cache.wetness + dt * 0.55f);
-        }
-    }
     auto* cell = actor->GetParentCell();
-    const bool inInterior = cell && cell->IsInteriorCell();
-    const float rainRate = (!inInterior && env.raining)
-                               ? (env.rainIntensity * env.skyExposure / std::max(cfg.rainSoakTime, 1.0f))
-                               : 0.0f;
-    if (rainRate > 0.0f && cache.wetness < cfg.rainMaxWet) {
-        cache.wetness = std::min(cfg.rainMaxWet, cache.wetness + rainRate * dt);
-    } else if (underwaterShare <= 0.05f && rainRate <= 0.0f && cache.wetness > 0.0f) {
-        const float heatBoost = isPlayer ? (1.0f + (cfg.fireDryBoost - 1.0f) * env.playerHeat) : 1.0f;
-        cache.wetness = std::max(0.0f, cache.wetness - (dt / std::max(cfg.dryTime, 1.0f)) * heatBoost);
-    }
+    dc::WetParams wp;
+    wp.enabled = cfg.wetness;
+    wp.inInterior = cell && cell->IsInteriorCell();
+    wp.raining = env.raining;
+    wp.rainIntensity = env.rainIntensity;
+    wp.skyExposure = env.skyExposure;
+    wp.rainSoakTime = cfg.rainSoakTime;
+    wp.rainMaxWet = cfg.rainMaxWet;
+    wp.dryTime = cfg.dryTime;
+    wp.heatBoost = isPlayer ? (1.0f + (cfg.fireDryBoost - 1.0f) * env.playerHeat) : 1.0f;
+    cache.wetness = dc::stepWetness(cache.wetness, dt, skip, underwaterShare, wp);
     return cache.wetness;
+}
+
+void BindLimbs(const std::function<bool(const char*, dc::M34&)>& bind, bool female, std::vector<dc::Capsule>& out) {
+    out.clear();
+    dc::M34 at[kBodyBoneCount]{};
+    bool known[kBodyBoneCount]{};
+    for (std::size_t i = 0; i < kBodyBoneCount; ++i) known[i] = bind(kBoneNames[i], at[i]);
+    for (const auto& s : kSpheres) {
+        if (!known[s.bone]) continue;
+        const dc::V3 p = at[s.bone].point(s.local);
+        out.push_back({p, p, female ? s.rFemale : s.rMale, s.flags});
+    }
+    for (const auto& c : kCapsules)
+        if (known[c.boneA] && known[c.boneB])
+            out.push_back({at[c.boneA].point(c.localA), at[c.boneB].point(c.localB), female ? c.rFemale : c.rMale, c.flags});
 }
 
 void GatherBody(RE::Actor* actor, ActorEnvCache& cache, const Config& cfg, std::vector<dc::Capsule>& out,
@@ -511,7 +538,7 @@ void GatherBody(RE::Actor* actor, ActorEnvCache& cache, const Config& cfg, std::
     }
 }
 
-void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const Config& cfg, std::vector<dc::Plane>& out) {
+void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const Config& cfg, float torsoZ, std::vector<dc::Plane>& out) {
     out.clear();
     if (!cfg.worldPlanes || !actor) return;
     const auto ap = actor->GetPosition();
@@ -548,7 +575,7 @@ void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const C
         }
     }
 
-    cache.cachedPlanes.push_back({{ap.x, ap.y, ap.z + 1.0f}, {0.0f, 0.0f, 1.0f}, 260.0f});
+    cache.cachedPlanes.push_back({{ap.x, ap.y, std::min(ap.z + 1.0f, torsoZ - 8.0f)}, {0.0f, 0.0f, 1.0f}, 260.0f});
     out = cache.cachedPlanes;
 }
 

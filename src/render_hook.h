@@ -24,7 +24,7 @@ unsigned long RenderThreadId();
 
 bool OnRenderThread();
 
-bool UploadFullBuffer(void* target, const std::uint8_t* bytes, std::uint32_t size);
+bool UploadFullBuffer(void* target, const std::uint8_t* bytes, std::uint32_t size, std::uint32_t offset = 0);
 
 bool ReadBackBuffer(void* src, std::vector<std::uint8_t>& out, std::string& why);
 

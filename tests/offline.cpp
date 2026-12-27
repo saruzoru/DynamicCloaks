@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "cloth_mesh.h"
+#include "mesh_subdivide.h"
+#include "fitting.h"
+#include "gear_fit.h"
 #include "cape_repair.h"
 #include "face_contact.h"
 #include "cloak_layers.h"
@@ -12,6 +15,7 @@
 #include "rig_sim.h"
 #include "sheet_sim.h"
 #include "torso_shell.h"
+#include "wet_time.h"
 
 #include <algorithm>
 #include <cctype>
@@ -700,6 +704,63 @@ bool RunRigBench() {
                         res[1][3], res[1][4], pass ? "ok" : "FAIL");
             ok &= pass;
         }
+    }
+    return ok;
+}
+
+bool RunLandingCheck() {
+    std::vector<dc::V3> rest;
+    std::vector<int> par;
+    for (int c = 0; c < 3; ++c) {
+        for (int k = 0; k < 9; ++k) {
+            rest.push_back({(float(c) - 1.0f) * (11.0f + 1.2f * float(k)), -8.0f - 0.9f * float(k), 14.0f - 10.5f * float(k)});
+            par.push_back(k == 0 ? -1 : int(rest.size()) - 2);
+        }
+    }
+    dc::M34 base{};
+    base.m[2][3] = 108.0f;
+    const dc::SimParams p = BaseParams();
+    bool ok = true;
+    for (int fps : {60, 120, 40}) {
+        dc::RigSim sim;
+        if (!sim.init(rest, par)) return false;
+        dc::FrameInput in;
+        dc::Plane ground;
+        ground.n = {0, 0, 1};
+        in.planes.push_back(ground);
+        in.hasRoot = true;
+        dc::StepStats st{};
+        std::vector<dc::M34> pose;
+        std::vector<dc::V3> last(rest.size()), vel(rest.size());
+        const float dt = 1.0f / float(fps), rise = 376.0f, fall = 930.0f, up = 1.0f, down = up + 2.0f * rise / fall;
+        float jolt = 0.0f, high = 0.0f, end = 0.0f, stretch = 1.0f;
+        for (int f = 0; float(f) * dt < down + 1.5f; ++f) {
+            const float t = float(f) * dt, tj = t - up, tl = t - down;
+            in.inAir = tj > 0.0f && tl < 0.0f;
+            dc::V3 pos{0.0f, 0.0f, in.inAir ? tj * (rise - 0.5f * fall * tj) : 0.0f};
+            in.rootWorld = BodyTransform(pos, 0.0f, 0.0f);
+            if (tl > 0.0f) pos.z -= 24.0f * std::sin(std::min(tl / 0.6f, 1.0f) * 3.14159f);
+            in.spine2World = BodyTransform(pos, 0.0f, 0.0f).mul(base);
+            in.simTime = t;
+            sim.step(dt, in, p, st);
+            stretch = std::max(stretch, st.maxStretch);
+            sim.pose(pose);
+            for (std::size_t i = 0; i < rest.size(); ++i) {
+                const dc::V3 at = pose[i].point(rest[i]);
+                if (!dc::finite(at)) return false;
+                const dc::V3 v = (at - last[i]) * (f ? 1.0f / dt : 0.0f);
+                if (tl > 2.0f * dt && f > 2) jolt = std::max(jolt, dc::len(v - vel[i]) / dt);
+                last[i] = at;
+                vel[i] = v;
+            }
+            const float hem = last[8].z - last[0].z;
+            if (tl > -dt && tl <= 0.0f) high = hem;
+            end = hem;
+        }
+        const bool pass = jolt < 9500.0f && stretch < 1.05f && high > -75.0f && end < -80.0f;
+        std::printf("  [landing] %3d fps  hem %.0f at touchdown, %.0f at the end  hardest pull %.0f u/s2  stretch %.3f  %s\n",
+                    fps, high, end, jolt, stretch, pass ? "ok" : "FAIL");
+        ok &= pass;
     }
     return ok;
 }
@@ -1443,6 +1504,86 @@ bool RunDump(const std::string& label, const std::vector<dc::ShapeMeshInput>& sh
     return true;
 }
 
+bool CheckGearFit() {
+    using namespace dc;
+    OuterGearBox box{};
+    box.ax[0]={1,0,0};box.ax[1]={0,1,0};box.ax[2]={0,0,1};
+    box.c={0,-12,0};box.half={.4f,1,3};
+    CapeGearSlice blade;
+    if (!blade.load(box,M34{},1)) return false;
+    const auto room=[&](float y) { return blade.room({-6,y,-5},{6,y,-5},{0,y,7},2.25f,-2.25f); };
+    if (std::abs(room(-12)-1.f)>.001f || std::abs(room(-10)+1.f)>.001f || room(-21)!=-2.25f) return false;
+    if (blade.room({2,-12,-3},{6,-12,-2},{5,-12,2},2.25f,-2.25f)!=-2.25f) return false;
+    if (blade.room({-5,-12,10},{6,-12,0},{5,-12,10},2.25f,-2.25f)!=-2.25f) return false;
+    box.ax[0]={.8f,.6f,0};box.ax[1]={-.6f,.8f,0};
+    if (!blade.load(box,M34{},1) || std::abs(room(-12)-1.04f)>.001f) return false;
+    StepStats combined{},layer{};
+    layer.clearanceCount=3;
+    layer.clearances[0]={4,1,{0,-1,0}};
+    layer.clearances[1]={4,3,{0,-1,0}};
+    layer.clearances[2]={9,-2,{0,-1,0}};
+    collectGearContacts(combined,layer);
+    layer.clearances[1].neededOutward=2;
+    layer.clearances[2].neededOutward=1;
+    collectGearContacts(combined,layer);
+    if (combined.clearanceCount!=2 || combined.clearances[0].neededOutward!=3 || combined.clearances[1].neededOutward!=1) return false;
+    CapeMount bow,quiver,hip;
+    for(float s:{-1.f,1.f}) for (float z:{-1.f,1.f}) {
+        bow.add({s*2,-12+s,z*30});
+        quiver.add({s*3,-12+s,z*20});
+        hip.add({s*2+12,-12+s,z*20});
+    }
+    const float slide=quiverSlide(bow,quiver,14);
+    if (std::abs(slide)<2.5f || std::abs(slide)>4.f || quiverSlide(bow,hip,14)!=0.f ||
+        quiverSlide(bow,quiver,0)!=0.f) return false;
+    FrameInput fresh{};
+    fresh.outerGearCount=2;
+    box.tag=6;fresh.outerGear[0]=box;
+    box.tag=9;fresh.outerGear[1]=box;
+    const float start=seatNewGear(fresh,6,M34{},2.f);
+    if (start!=2.f || fresh.outerGear[0].c.y!=-14.f || fresh.outerGear[1].c.y!=-12.f) return false;
+    float a=capeGearOffset(0,8,1.f/60.f);
+    if (a<4 || a>8 || capeGearOffset(a,0,1.f/60.f)<a*.7f) return false;
+    for (int i=0;i<60;++i) a=capeGearOffset(a,0,1.f/60.f);
+    return a>=0 && a<.01f;
+}
+
+}
+
+bool CheckPadSides() {
+    dc::ArmourSurface suit;
+    std::vector<dc::V3> p;
+    for (float sign:{-1.f,1.f}) {
+        const auto o=unsigned(p.size());
+        for (unsigned i=0;i<4;++i) for (unsigned j=0;j<3;++j) {
+            const dc::V3 q={sign*(8.f+4.f*i),8.f*j-8.f,25.f-2.f*i};
+            p.push_back(q);
+            suit.points.push_back({q,{},1,unsigned(p.size()-1)});
+            if (i && j) {
+                const unsigned a=o+3*i+j;
+                suit.indices.insert(suit.indices.end(),{a-4,a-3,a-1,a-3,a,a-1});
+            }
+        }
+    }
+    suit.findShoulderFeatures(p);
+    if (suit.padSides()!=3 || suit.pad[0].inner!=8.f || suit.pad[1].outer!=20.f ||
+        suit.shoulder.front()!=1 || suit.shoulder.back()!=2) return false;
+    p.front().z=-4.f;
+    suit.findShoulderFeatures(p);
+    if (suit.padSides()!=2 || suit.shoulder[1] || suit.shoulder.back()!=2) return false;
+    suit.indices.insert(suit.indices.end(),{11,12,13});
+    suit.findShoulderFeatures(p);
+    if (suit.padSides() || suit.shoulder.back()) return false;
+
+    for(unsigned i=0;i<10;++i) {
+        const auto a=unsigned(p.size());
+        const dc::V3 q={-20.f-float(i/2),i%2 ? 5.f : -5.f,22.f+.25f*i};
+        p.push_back(q);
+        suit.points.push_back({q,{},1,a});
+        suit.indices.insert(suit.indices.end(),{a,9+i%2,10+i%2});
+    }
+    suit.findShoulderFeatures(p);
+    return suit.padSides()==1 && suit.shoulder.back()==1 && !suit.shoulder[23];
 }
 
 bool CheckDrape() {
@@ -1709,6 +1850,89 @@ bool CheckCapeRepairs() {
            live.update(gpu,{}) && live.draw==gpu;
 }
 
+bool CheckHoodedCape() {
+    using namespace dc;
+    constexpr unsigned rows=12,cols=9,ring=8,rings=4;
+    for (const bool raised:{true,false}) {
+        ShapeMeshInput sh;
+        for (unsigned r=0;r<rows;++r) for (unsigned c=0;c<cols;++c) sh.pos.push_back({4.f*c-16.f,-9.f,14.f-7.f*r});
+        for (unsigned r=0;r+1<rows;++r) for (unsigned c=0;c+1<cols;++c) {
+            const unsigned a=r*cols+c,b=a+cols;
+            sh.indices.insert(sh.indices.end(),{a,b,a+1,a+1,b,b+1});
+        }
+        const auto cape=unsigned(sh.pos.size());
+
+        for (unsigned r=0;r<rings;++r) for (unsigned c=0;c<ring;++c) {
+            const float t=6.2831853f*float(c)/ring;
+            sh.pos.push_back(raised ? V3{8.f*std::sin(t),-1.f-8.f*std::cos(t),14.f+5.f*r} : V3{6.f*std::sin(t),-12.f-2.f*std::cos(t),9.f-3.f*r});
+        }
+        for (unsigned r=0;r+1<rings;++r) for (unsigned c=0;c<ring;++c) {
+            const unsigned a=cape+r*ring+c,b=cape+r*ring+(c+1)%ring;
+            sh.indices.insert(sh.indices.end(),{a,a+ring,b,b,a+ring,b+ring});
+        }
+        const auto count=unsigned(sh.pos.size());
+        BoneSkin4 w{}; w.w[0]=1;
+        sh.skin.assign(count,w);
+        sh.skinPos=sh.pos;
+        auto& weight=raised ? sh.hood : sh.cowl;
+        weight.assign(count,0.f);
+        for (unsigned i=cape+(raised ? ring : 0);i<count;++i) weight[i]=.9f;
+        ShapeMeshInput trim;
+        for (const float x:{-9.f,-7.f}) for (const float z:{-65.f,-73.f}) trim.pos.push_back({x,-9.f,z});
+        trim.indices={0,1,2,2,1,3};
+        ClothMesh m;
+        ClothMeshInfo info;
+        const auto kind=raised ? ClothMesh::kHoodUp : ClothMesh::kHoodDown;
+        if (!m.build({sh,trim},info) || std::abs(m.zMax-14.f)>.01f || m.drawPart.size()!=count) return false;
+        for (unsigned i=0;i<count;++i)
+            if ((i>=cape ? m.drawPart[i]!=kind || m.shapes[0].verts[i].freeWeight!=0 : m.drawPart[i]!=0 && i!=4)) return false;
+        for (const auto* ids:{&m.collarIndices,&m.contactIndices}) for (auto i:*ids) if (i>=cape) return false;
+
+        auto swung=m.restPos;
+        for (std::size_t i=0;i<swung.size();++i) swung[i].y-=.3f*std::max(0.f,-swung[i].z)*m.freeWeight[i];
+        std::vector<V3> nrm,out,on,ot;
+        m.computeProxyNormals(swung,nrm);
+        m.reconstructShape(1,swung,nrm,out,on,ot);
+        for (int k=0;k<3;++k) if (std::abs(len(out[k+1]-out[k])-len(trim.pos[k+1]-trim.pos[k]))>.02f) return false;
+        if (out[1].y>out[0].y-1.f) return false;
+
+        auto body=std::make_shared<ArmourSurface>();
+        for (unsigned r=0;r<5;++r) for (unsigned c=0;c<11;++c)
+            body->points.push_back({V3{6.f*c-30.f,-13.f,16.f-6.f*r},w,1,unsigned(body->points.size())});
+        for (unsigned r=0;r<4;++r) for (unsigned c=0;c<10;++c) {
+            const unsigned a=r*11+c,b=a+11;
+            body->indices.insert(body->indices.end(),{a,b,a+1,a+1,b,b+1});
+        }
+        FrameInput in{};
+        in.hasShell=in.manualFit=true;
+        in.armour=body;
+        in.armourMats.resize(1);
+        M34 bone{};
+        in.boneMats=&bone;
+        in.boneMatCount=1;
+        const MaskPose draw{sh.skin,&sh.skinPos,true,false,false,nullptr,false,nullptr,nullptr,&sh.skinPos};
+        SimParams p;
+        FaceContact pass;
+        for (int i=0;i<30;++i) {
+            StepStats st{};
+            pass.pos=m.restPos;
+            pass.normal=m.restNormal;
+            pass.solve(m,in,p,.016f,st,&draw);
+        }
+        if (pass.drawShift.size()!=count) return false;
+        float moved=0,most=0,least=1e9f;
+        for (unsigned i=0;i<cape;++i) moved=std::max(moved,len(pass.drawShift[i]));
+        for (unsigned i=cape;i<count;++i) {
+            const float l=len(pass.drawShift[i]);
+            if (!finite(pass.drawShift[i])) return false;
+            most=std::max(most,l);
+            least=std::min(least,l);
+        }
+        if (moved<1.f || (raised ? most>0.f : least<.5f || most>moved+.01f)) return false;
+    }
+    return true;
+}
+
 bool CheckEnclosedArmour() {
     using namespace dc;
     ClothMesh m;
@@ -1908,7 +2132,9 @@ bool CheckPosedSurface() {
     using namespace dc;
     SimParams params;
     if (params.hideClippingArmor || params.hideCapeAtNeck || !params.faceContacts || !params.steadyShoulders) return false;
-    if (params.shoulderClampHeight!=22.5f || clampHeight(-100.f)!=0.f || clampHeight(100.f)!=24.f ||
+    if (params.shoulderClampHeight!=22.5f || kClampMin!=0.f || kClampMax!=24.f ||
+
+        !(kClampLow<=kClampMin) || !(kClampHigh>=kClampMax) || clampHeight(-100.f)!=kClampLow || clampHeight(100.f)!=kClampHigh ||
         clampHeight(std::nanf(""))!=kClampDefault || clampHeight(0)!=0) return false;
 
     if (shoulderMotion(-params.shoulderClampHeight)<=0 || shoulderMotion(-kClampMin)!=0 ||
@@ -1972,6 +2198,19 @@ bool CheckPosedSurface() {
             layers::previousCloak(burst,46,46) || layers::previousCloak(reverse,0,57)) return false;
     }
     {
+        {
+        const int item=0,other=0,p[4]{};
+        using W=layers::WornPart;
+        const W twice[]={{&item,&p[0],7,false},{&item,&p[1],7,false}};
+        const W thrice[]={{&item,&p[0],7,false},{&item,&p[1],7,false},{&other,&p[2],7,false},{&item,&p[3],7,false}};
+        const W parts[]={{&item,&p[0],7,false},{&item,&p[1],8,false}};
+        const W shared[]={{&item,&p[0],7,false},{&item,&p[0],7,false}};
+        const W firstHidden[]={{&item,&p[0],7,true},{&item,&p[1],7,false}};
+        const W again[]={{&item,&p[0],7,false},{&item,&p[1],7,true}};
+        if (layers::secondCopies(twice)!=2 || layers::secondCopies(thrice)!=10 || layers::secondCopies(parts) ||
+            layers::secondCopies(shared) || layers::secondCopies(firstHidden) || layers::secondCopies(again) ||
+            layers::secondCopies({})) return false;
+        }
         if (!layers::referenceBody("3BA") || !layers::referenceBody("CBBE_0") ||
             layers::referenceBody("3BA cloak") || layers::referenceBody(nullptr)) return false;
         struct Layer {
@@ -2257,6 +2496,1199 @@ bool CheckBindFit(const fs::path& path) {
     return false;
 }
 
+bool CheckAntiJitterAndSwing(const std::vector<dc::ShapeMeshInput>& shapes, const std::shared_ptr<dc::TorsoShell>& shell,
+                             const dc::M34 shellBones[6]) {
+    dc::ClothMesh mesh;
+    dc::ClothMeshInfo info;
+    auto copy = shapes;
+    if (!mesh.build(copy, info)) return false;
+    dc::SheetSim sheet;
+    if (!sheet.init(&mesh)) return true;
+
+    dc::M34 base{};
+    if (mesh.zMax < 80.0f) base.m[2][3] = 114.0f - mesh.zMax;
+
+    const float dts[5] = {1.0f / 40.0f, 1.0f / 53.9f, 1.0f / 60.0f, 1.0f / 106.0f, 1.0f / 144.0f};
+    dc::SimParams p{};
+    dc::SimParams pSteady = p;
+    pSteady.gustStrength = 0.0f;
+    dc::FrameInput in{};
+    in.hasShell = shell != nullptr;
+    in.shell = shell;
+    in.hasRoot = true;
+    dc::StepStats st{};
+    std::vector<dc::V3> prevPos, curPos, nrm;
+    float t = 0.0f, travel = 0.0f;
+    float maxJump = 0.0f;
+    for (int i = 0; i < 140; ++i) {
+        const float dt = dts[i % 5];
+        t += dt;
+        travel += 280.0f * dt;
+        dc::M34 body{};
+        body.m[1][3] = travel;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.simTime = t;
+        sheet.step(dt, in, pSteady, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "anti-jitter")) return false;
+        if (i >= 70 && prevPos.size() == curPos.size()) {
+            for (std::size_t v = 0; v < curPos.size(); ++v) {
+                if (mesh.freeWeight[v] <= 0.0f) continue;
+                maxJump = std::max(maxJump, dc::len(curPos[v] - prevPos[v]));
+            }
+        }
+        prevPos = curPos;
+    }
+
+    sheet.reset();
+    float maxLat = 0.0f;
+    float endLat = 0.0f;
+    t = 0.0f;
+    for (int i = 0; i < 120; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        const float yaw = (t < 0.25f) ? (3.14159265f * (t / 0.25f)) : 3.14159265f;
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        dc::M34 body{};
+        body.m[0][0] = c; body.m[0][1] = -s;
+        body.m[1][0] = s; body.m[1][1] = c;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "sword-swing")) return false;
+        float avgX = 0.0f;
+        int nHem = 0;
+        for (std::size_t v = 0; v < curPos.size(); ++v) {
+            if (mesh.dropFrac[v] < 0.8f) continue;
+            avgX += curPos[v].x - mesh.restPos[v].x;
+            ++nHem;
+        }
+        if (nHem > 0) {
+            avgX = std::fabs(avgX / float(nHem));
+            maxLat = std::max(maxLat, avgX);
+            if (i == 119) endLat = avgX;
+        }
+    }
+
+    sheet.reset();
+    float z = 500.0f, vz = 0.0f;
+    t = 0.0f;
+    float maxFallJump = 0.0f;
+    prevPos.clear();
+    for (int i = 0; i < 150; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        if (t < 1.3f) {
+            vz = std::max(vz - 550.0f * dt, -520.0f);
+            z += vz * dt;
+            in.inAir = true;
+        } else {
+            vz = (t < 1.42f) ? -120.0f * (1.0f - (t - 1.3f) / 0.12f) : 0.0f;
+            z += vz * dt;
+            in.inAir = false;
+        }
+        dc::M34 body{};
+        body.m[2][3] = z;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "freefall")) return false;
+        if (t >= 1.28f && t <= 1.55f && prevPos.size() == curPos.size()) {
+            for (std::size_t v = 0; v < curPos.size(); ++v) {
+                if (mesh.freeWeight[v] <= 0.0f) continue;
+                maxFallJump = std::max(maxFallJump, dc::len(curPos[v] - prevPos[v]));
+            }
+        }
+        prevPos = curPos;
+    }
+
+    const bool ok = (maxJump < 1.0f) && (maxLat > 1.2f) && (endLat < maxLat * 0.85f) && (maxFallJump < 18.0f);
+    std::printf("  1.25 physics check (jitter=%.2f, whip=%.2f->%.2f, landJump=%.2f): %s\n",
+                maxJump, maxLat, endLat, maxFallJump, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool CheckHipScabbardAndCollarFit() {
+    dc::HipBox hb{};
+    hb.c = {12.0f, -3.0f, -30.0f};
+    hb.ax[0] = {1, 0, 0};
+    hb.ax[1] = {0, 1, 0};
+    hb.ax[2] = {0, 0, 1};
+    hb.lim[0] = 3.5f;
+    hb.lim[1] = 2.0f;
+    hb.lim[2] = 14.0f;
+    dc::V3 p{11.5f, -3.2f, -30.0f}, n{};
+    const bool pushed = dc::pushOutHipBox(p, hb, 5.0f, n);
+    if (!pushed || (p.x <= 11.5f && p.y >= -3.2f)) {
+        std::cerr << "FAIL: side-hip scabbard push did not clear radially outward\n";
+        return false;
+    }
+
+    std::vector<dc::V3> ring, flat;
+    for (int i = 0; i < 12; ++i) {
+        const float a = float(i) * (6.2831853f / 12.0f);
+        ring.push_back({std::cos(a) * 8.0f, 2.0f + std::sin(a) * 8.0f, 20.0f});
+        ring.push_back({std::cos(a) * 14.0f, 2.0f + std::sin(a) * 14.0f, 18.0f});
+    }
+    ring.push_back({0.0f, -10.0f, -25.0f});
+    for (int ix = -2; ix <= 2; ++ix) {
+        for (int iz = 0; iz < 5; ++iz) flat.push_back({float(ix) * 4.0f, -6.0f, 20.0f - float(iz) * 10.0f});
+    }
+    if (!dc::detectNeckHole(ring, {}, {})) {
+        std::cerr << "FAIL: detectNeckHole missed collar ring\n";
+        return false;
+    }
+    if (dc::detectNeckHole(flat, {}, {})) {
+        std::cerr << "FAIL: detectNeckHole false positive on flat panel\n";
+        return false;
+    }
+
+    const dc::V3 innerSide{8.0f, 2.0f, 20.0f};
+    const dc::V3 innerFront{0.0f, 10.0f, 20.0f};
+    const dc::V3 outerSide{18.0f, 2.0f, 20.0f};
+    const dc::V3 outerFront{0.0f, 20.0f, 20.0f};
+    const dc::V3 smallPt{1.0f, 2.0f, 20.0f};
+
+    dc::Fitting fInX, fInY, fOutX, fOutY, fBothX, fBothY, fShrink;
+    fInX.v[dc::Fitting::NeckInnerX] = 3.0f;
+    fInY.v[dc::Fitting::NeckInnerY] = 3.0f;
+    fOutX.v[dc::Fitting::NeckOuterX] = 3.0f;
+    fOutY.v[dc::Fitting::NeckOuterY] = 3.0f;
+    fBothX.v[dc::Fitting::NeckBothX] = 3.0f;
+    fBothY.v[dc::Fitting::NeckBothY] = 3.0f;
+    fShrink.v[dc::Fitting::NeckBothX] = -6.0f;
+
+    const auto rInXS = fInX.at(innerSide), rInXF = fInX.at(innerFront);
+    const auto rInYF = fInY.at(innerFront), rInYS = fInY.at(innerSide);
+    const auto rOutXS = fOutX.at(outerSide), rOutYF = fOutY.at(outerFront);
+    const auto rBothXS = fBothX.at(innerSide), rBothYF = fBothY.at(innerFront);
+    const auto rShrinkS = fShrink.at(innerSide), rZeroSmall = fInY.at(smallPt);
+
+    if (!(rInXS.x > innerSide.x + 1.0f && std::fabs(rInXS.y - innerSide.y) < 1e-3f &&
+          std::fabs(rInXF.x - innerFront.x) < 1e-3f && std::fabs(rInXF.y - innerFront.y) < 1e-3f)) {
+        std::cerr << "FAIL: NeckInnerX did not isolate X expansion\n";
+        return false;
+    }
+    if (!(rInYF.y > innerFront.y + 1.0f && std::fabs(rInYF.x - innerFront.x) < 1e-3f &&
+          std::fabs(rInYS.x - innerSide.x) < 1e-3f && std::fabs(rInYS.y - innerSide.y) < 1e-3f)) {
+        std::cerr << "FAIL: NeckInnerY did not isolate Y expansion\n";
+        return false;
+    }
+    if (!(rOutXS.x > outerSide.x + 1.0f && rOutYF.y > outerFront.y + 1.0f &&
+          rBothXS.x > innerSide.x + 1.0f && rBothYF.y > innerFront.y + 1.0f)) {
+        std::cerr << "FAIL: NeckOuter/NeckBoth X/Y did not expand opening\n";
+        return false;
+    }
+    if (!(rShrinkS.x >= 2.0f && rShrinkS.x < innerSide.x)) {
+        std::cerr << "FAIL: NeckBothX shrink inverted sign or failed to shrink\n";
+        return false;
+    }
+    if (!(std::fabs(rZeroSmall.x - smallPt.x) < 1e-3f && std::fabs(rZeroSmall.y - smallPt.y) < 1e-3f)) {
+        std::cerr << "FAIL: zero delta on small-radius neck vertex moved point\n";
+        return false;
+    }
+
+    {
+        dc::V3 prevN{};
+        bool havePrev = false;
+        float maxFlipDeg = 0.0f;
+        for (int s = 0; s <= 40; ++s) {
+            const float x = 7.0f + float(s) * 0.2f;
+            dc::V3 pt{x, -4.5f, -30.0f};
+            dc::V3 hn{};
+            if (dc::pushOutHipBox(pt, hb, 5.0f, hn)) {
+                if (havePrev) {
+                    const float cs = std::clamp(dc::dot(prevN, hn), -1.0f, 1.0f);
+                    maxFlipDeg = std::max(maxFlipDeg, std::acos(cs) * 57.29578f);
+                }
+                prevN = hn;
+                havePrev = true;
+            }
+        }
+        if (!havePrev || maxFlipDeg > 35.0f) {
+            std::cerr << "FAIL: pushOutHipBox corner normal flipped by " << maxFlipDeg << " deg\n";
+            return false;
+        }
+    }
+    std::printf("  1.25 scabbard radial push & X/Y collar opening fit: PASS\n");
+    return true;
+}
+
+bool CheckWetTimeSkip() {
+    dc::GameTimeTracker clk;
+    const float dt60 = 1.0f / 60.0f;
+    const float day1Step = dt60 * 20.0f / 86400.0f;
+    const float hour1Step = dt60 * 20.0f / 3600.0f;
+
+    float d = 1.0f, h = 23.95f;
+    if (clk.step(d, h, 20.0f, dt60) != 0.0f) { std::cerr << "FAIL: init returned non-zero skip\n"; return false; }
+    for (int i = 0; i < 1200; ++i) {
+        d += day1Step;
+        h += hour1Step;
+        if (h >= 24.0f) h -= 24.0f;
+        if (clk.step(d, h, 20.0f, dt60) != 0.0f) {
+            std::cerr << "FAIL: false skip on Day 1 normal play at i=" << i << "\n";
+            return false;
+        }
+    }
+    clk.reset();
+    float dBig = 10000.0f, hBig = 23.95f;
+    clk.step(dBig, hBig, 20.0f, dt60);
+    for (int i = 0; i < 1200; ++i) {
+        dBig += day1Step;
+        hBig += hour1Step;
+        if (hBig >= 24.0f) hBig -= 24.0f;
+        if (clk.step(dBig, hBig, 20.0f, dt60) != 0.0f) {
+            std::cerr << "FAIL: false skip on Day 10000 normal play at i=" << i << "\n";
+            return false;
+        }
+    }
+
+    dc::WetParams dryOut;
+    for (float ts : {20.0f, 6.0f, 0.0f}) {
+        for (float hours : {1.0f, 24.0f}) {
+            clk.reset();
+            clk.step(10.0f, 12.0f, ts, dt60);
+            const float skip = clk.step(10.0f + hours / 24.0f, std::fmod(12.0f + hours, 24.0f), ts, dt60);
+            const float wAfter = dc::stepWetness(1.0f, dt60, skip, 0.0f, dryOut);
+            if (!(skip > 120.0f && wAfter == 0.0f)) {
+                std::cerr << "FAIL: wait " << hours << "h at ts=" << ts << " gave skip=" << skip << " wet=" << wAfter << "\n";
+                return false;
+            }
+        }
+    }
+
+    clk.reset();
+    float df = 5.0f, hf = 8.0f;
+    float wUnpaused = 1.0f;
+    clk.step(df, hf, 20.0f, 1.0f / 120.0f);
+    for (int i = 0; i < 120; ++i) {
+        df += (1.0f / 24.0f) / 120.0f;
+        hf += 1.0f / 120.0f;
+        const float skip = clk.step(df, hf, 20.0f, 1.0f / 120.0f);
+        wUnpaused = dc::stepWetness(wUnpaused, 1.0f / 120.0f, skip, 0.0f, dryOut);
+    }
+    if (wUnpaused != 0.0f) {
+        std::cerr << "FAIL: unpaused fast wait left wetness=" << wUnpaused << "\n";
+        return false;
+    }
+
+    clk.reset();
+    clk.step(3.0f, 10.0f, 20.0f, dt60);
+    const float skipFwd = clk.step(3.0f, 14.0f, 20.0f, dt60);
+    if (dc::stepWetness(1.0f, dt60, skipFwd, 0.0f, dryOut) != 0.0f) {
+        std::cerr << "FAIL: forward gamehour jump did not dry cape\n";
+        return false;
+    }
+    if (clk.step(3.0f, 6.0f, 20.0f, dt60) != 0.0f) {
+        std::cerr << "FAIL: backward 8h jump produced skip\n";
+        return false;
+    }
+    clk.step(3.0f, 20.0f, 20.0f, dt60);
+    if (clk.step(3.0f, 5.0f, 20.0f, dt60) != 0.0f) {
+        std::cerr << "FAIL: backward 15h jump (20->5) produced skip\n";
+        return false;
+    }
+
+    dc::WetParams rainOpen = dryOut;
+    rainOpen.raining = true;
+    rainOpen.rainIntensity = 1.0f;
+    rainOpen.skyExposure = 1.0f;
+    dc::WetParams rainIndoors = rainOpen;
+    rainIndoors.inInterior = true;
+    dc::WetParams rainRoof = rainOpen;
+    rainRoof.skyExposure = 0.0f;
+    if (dc::stepWetness(1.0f, dt60, 180.0f, 0.0f, rainIndoors) != 0.0f ||
+        dc::stepWetness(1.0f, dt60, 180.0f, 0.0f, rainRoof) != 0.0f) {
+        std::cerr << "FAIL: sheltered wait in rain did not dry\n";
+        return false;
+    }
+    if (std::fabs(dc::stepWetness(0.0f, dt60, 180.0f, 0.0f, rainOpen) - rainOpen.rainMaxWet) > 1e-4f) {
+        std::cerr << "FAIL: open rain wait did not soak to rainMaxWet\n";
+        return false;
+    }
+    if (dc::stepWetness(1.0f, dt60, 180.0f, 0.8f, dryOut) < 0.99f) {
+        std::cerr << "FAIL: waiting in water dried cape\n";
+        return false;
+    }
+
+    clk.reset();
+    if (clk.step(1.0f, 1.0f, 20.0f, dt60) != 0.0f) {
+        std::cerr << "FAIL: post-reset first step returned non-zero\n";
+        return false;
+    }
+    std::printf("  Wetness game-time skip drying: PASS\n");
+    return true;
+}
+
+bool CheckUnderwaterAndWetSmoothness(const std::vector<dc::ShapeMeshInput>& shapes,
+                                     const std::shared_ptr<dc::TorsoShell>& shell,
+                                     const dc::M34 shellBones[6]) {
+    dc::ClothMesh mesh;
+    dc::ClothMeshInfo info;
+    auto copy = shapes;
+    if (!mesh.build(copy, info)) return false;
+    dc::SheetSim sheet;
+    if (!sheet.init(&mesh)) return true;
+
+    dc::M34 base{};
+    if (mesh.zMax < 80.0f) base.m[2][3] = 114.0f - mesh.zMax;
+
+    auto maxLinkBendDeg = [&]() {
+        const auto& g = sheet.grid();
+        const auto& gp = g.positions();
+        const std::size_t C = sheet.cols(), R = sheet.rows();
+        float maxDeg = 0.0f;
+        for (std::size_t c = 0; c < C; ++c) {
+            for (std::size_t r = 1; r + 1 < R; ++r) {
+                const std::size_t i0 = r * C + c - C, i1 = r * C + c, i2 = r * C + c + C;
+                if (i2 >= gp.size() || !g.isFree(i0) || !g.isFree(i1) || !g.isFree(i2)) continue;
+                const dc::V3 a = gp[i1] - gp[i0], b = gp[i2] - gp[i1];
+                const float la = dc::len(a), lb = dc::len(b);
+                if (la < 0.1f || lb < 0.1f) continue;
+                const float cs = std::clamp(dc::dot(a, b) / (la * lb), -1.0f, 1.0f);
+                maxDeg = std::max(maxDeg, std::acos(cs) * 57.29578f);
+            }
+        }
+        return maxDeg;
+    };
+
+    dc::SimParams p{};
+    dc::FrameInput in{};
+    in.hasShell = shell != nullptr;
+    in.shell = shell;
+    in.hasRoot = true;
+    in.waterZ = 250.0f;
+    in.wetness = 1.0f;
+    dc::StepStats st{};
+    std::vector<dc::V3> curPos, nrm;
+
+    const float pitch = 80.0f * (3.14159265f / 180.0f);
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    dc::M34 swimRot{};
+    swimRot.m[1][1] = cp;  swimRot.m[1][2] = sp;
+    swimRot.m[2][1] = -sp; swimRot.m[2][2] = cp;
+
+    float t = 0.0f, travel = 0.0f, worstClip = 0.0f, swimMaxBend = 0.0f;
+    for (int i = 0; i < 90; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        travel += 180.0f * dt;
+        dc::M34 body = swimRot;
+        body.m[1][3] = travel;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.hipGearCount = 1;
+        in.hipGear[0].ax[0] = body.vec({1, 0, 0});
+        in.hipGear[0].ax[1] = body.vec({0, 1, 0});
+        in.hipGear[0].ax[2] = body.vec({0, 0, 1});
+        in.hipGear[0].half = {1.8f, 2.2f, 14.0f};
+        in.hipGear[0].tag = 9;
+        in.hipGear[0].c = in.spine2World.point({-10.0f, -8.5f, -24.0f});
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "underwater-swim")) return false;
+        if (i >= 15) {
+            const auto& gp = sheet.grid().positions();
+            const auto& gr = sheet.grid().restPositions();
+            for (std::size_t k = 0; k < gp.size(); ++k) {
+                if (!sheet.grid().isFree(k)) continue;
+                worstClip = std::max(worstClip, gp[k].y - gr[k].y);
+            }
+            swimMaxBend = std::max(swimMaxBend, maxLinkBendDeg());
+        }
+    }
+
+    for (int i = 0; i < 90; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        const float yaw = 1.5707963f * std::sin(3.0f * float(i) * dt);
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        dc::M34 yawRot{};
+        yawRot.m[0][0] = cy; yawRot.m[0][1] = -sy;
+        yawRot.m[1][0] = sy; yawRot.m[1][1] = cy;
+        dc::M34 body = yawRot.mul(swimRot);
+        body.m[1][3] = travel;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.hipGear[0].ax[0] = body.vec({1, 0, 0});
+        in.hipGear[0].ax[1] = body.vec({0, 1, 0});
+        in.hipGear[0].ax[2] = body.vec({0, 0, 1});
+        in.hipGear[0].c = in.spine2World.point({-10.0f, -8.5f, -24.0f});
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "underwater-rotate")) return false;
+        const auto& gp = sheet.grid().positions();
+        const auto& gr = sheet.grid().restPositions();
+        for (std::size_t k = 0; k < gp.size(); ++k) {
+            if (!sheet.grid().isFree(k)) continue;
+            worstClip = std::max(worstClip, gp[k].y - gr[k].y);
+        }
+        swimMaxBend = std::max(swimMaxBend, maxLinkBendDeg());
+    }
+
+    sheet.reset();
+    in.waterZ = 250.0f;
+    in.wetness = 1.0f;
+    in.hipGearCount = 0;
+    float minHemY = 1e30f, maxHemY = -1e30f, minHemX = 1e30f, maxHemX = -1e30f;
+    std::size_t hemNode = 0;
+    {
+        const auto& gr = sheet.grid().restPositions();
+        float bestScore = -1e30f;
+        for (std::size_t k = 0; k < gr.size(); ++k) {
+            if (!sheet.grid().isFree(k)) continue;
+            const float score = -gr[k].z - std::fabs(gr[k].x) * 2.0f;
+            if (score > bestScore) { bestScore = score; hemNode = k; }
+        }
+    }
+    const float restHemY = sheet.grid().restPositions()[hemNode].y;
+    t = 0.0f;
+    for (int i = 0; i < 120; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        dc::M34 body{};
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "underwater-hover")) return false;
+        if (i >= 30) {
+            const auto& gp = sheet.grid().positions();
+            const auto& gr = sheet.grid().restPositions();
+            for (std::size_t k = 0; k < gp.size(); ++k) {
+                if (!sheet.grid().isFree(k)) continue;
+                worstClip = std::max(worstClip, gp[k].y - gr[k].y);
+            }
+            swimMaxBend = std::max(swimMaxBend, maxLinkBendDeg());
+            minHemY = std::min(minHemY, gp[hemNode].y);
+            maxHemY = std::max(maxHemY, gp[hemNode].y);
+            minHemX = std::min(minHemX, gp[hemNode].x);
+            maxHemX = std::max(maxHemX, gp[hemNode].x);
+        }
+    }
+    const float floatLift = restHemY - maxHemY;
+    const float floatRange = std::hypot(maxHemY - minHemY, maxHemX - minHemX);
+
+    sheet.reset();
+    in.waterZ = -1e30f;
+    in.hipGearCount = 0;
+    in.wetness = 1.0f;
+    t = 0.0f;
+    travel = 0.0f;
+    float wetMaxBend = 0.0f;
+    for (int i = 0; i < 120; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        if (i < 60) travel += 320.0f * dt;
+        dc::M34 body{};
+        body.m[1][3] = travel;
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "wet-smooth")) return false;
+        if (i >= 15) wetMaxBend = std::max(wetMaxBend, maxLinkBendDeg());
+    }
+
+    sheet.reset();
+    in.wetness = 0.0f;
+    in.hipGearCount = 1;
+    in.hipGear[0].ax[0] = {1, 0, 0};
+    in.hipGear[0].ax[1] = {0, 1, 0};
+    in.hipGear[0].ax[2] = {0, 0, 1};
+    in.hipGear[0].half = {1.8f, 2.2f, 14.0f};
+    in.hipGear[0].tag = 9;
+    std::vector<dc::V3> prevHip;
+    float scbJitter = 0.0f;
+    t = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        dc::M34 body{};
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.hipGear[0].c = in.spine2World.point({-10.0f + std::sin(float(i) * 0.9f), -8.5f, -24.0f});
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(curPos, nrm);
+        if (!CheckFinite(curPos, "scabbard-jitter")) return false;
+        if (i >= 15 && prevHip.size() == curPos.size()) {
+            for (std::size_t v = 0; v < curPos.size(); ++v) {
+                if (mesh.freeWeight[v] <= 0.0f || mesh.restPos[v].x > -4.0f || mesh.restPos[v].z > -8.0f) continue;
+                scbJitter = std::max(scbJitter, dc::len(curPos[v] - prevHip[v]));
+            }
+        }
+        prevHip = curPos;
+    }
+
+    sheet.reset();
+    dc::FaceContact fc;
+    in.waterZ = -1e30f;
+    in.wetness = 1.0f;
+    in.hipGearCount = 1;
+    in.hipGear[0].ax[0] = {1, 0, 0};
+    in.hipGear[0].ax[1] = {0, 1, 0};
+    in.hipGear[0].ax[2] = {0, 0, 1};
+    in.hipGear[0].half = {1.8f, 2.2f, 14.0f};
+    in.hipGear[0].tag = 9;
+    std::vector<dc::V3> prevWetScb, prevSheetScb;
+    float wetScbJit = 0.0f, wetSheetJit = 0.0f;
+    std::uint32_t wetScbCapped = 0, wetBeltHits = 0;
+    int worstWetFrame = -1;
+    t = 0.0f;
+    for (int i = 0; i < 120; ++i) {
+        const float dt = 1.0f / 60.0f;
+        t += dt;
+        dc::M34 body{};
+        in.rootWorld = body;
+        in.spine2World = body.mul(base);
+        for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+        in.hipGear[0].c = in.spine2World.point({-10.0f, -8.5f, -24.0f});
+        in.simTime = t;
+        sheet.step(dt, in, p, st);
+        sheet.writeLocal(fc.pos, fc.normal);
+        const auto sheetPos = fc.pos;
+        dc::StepStats fcSt{};
+        fc.solve(mesh, in, p, dt, fcSt);
+        wetScbCapped += fcSt.faceCapped;
+        if (i >= 60) wetBeltHits += fcSt.beltHits;
+        if (!CheckFinite(fc.pos, "wet-scabbard-fc")) return false;
+        if (i >= 60 && prevWetScb.size() == fc.pos.size()) {
+            for (std::size_t v = 0; v < fc.pos.size(); ++v) {
+                if (mesh.freeWeight[v] <= 0.0f || mesh.restPos[v].x > -4.0f || mesh.restPos[v].z > -8.0f) continue;
+                const float df = dc::len(fc.pos[v] - prevWetScb[v]);
+                const float ds = dc::len(sheetPos[v] - prevSheetScb[v]);
+                if (df > wetScbJit) { wetScbJit = df; worstWetFrame = i; }
+                wetSheetJit = std::max(wetSheetJit, ds);
+            }
+        }
+        prevWetScb = fc.pos;
+        prevSheetScb = sheetPos;
+    }
+
+    std::printf("  Underwater & wet smoothness (clip=%.2f, swimBend=%.1f deg, wetBend=%.1f deg, floatLift=%.2f, floatRange=%.2f, scbJit=%.2f, wetScb=%.3f [sheet=%.3f f=%d belt=%u cap=%u]): ",
+                worstClip, swimMaxBend, wetMaxBend, floatLift, floatRange, scbJitter, wetScbJit, wetSheetJit, worstWetFrame, wetBeltHits, wetScbCapped);
+    if (worstClip > 0.5f || swimMaxBend > 55.0f || wetMaxBend > 68.0f || floatLift < 5.0f || floatRange < 3.0f ||
+        scbJitter >= 1.2f || wetScbJit >= 0.16f || wetScbCapped > 0) {
+        std::printf("FAIL\n");
+        std::cerr << "FAIL: underwater/wet/scabbard check exceeded limit (clip<=0.5, swimBend<=55, wetBend<=68, floatLift>=5, floatRange>=3, scbJit<1.2, wetScb<0.16, cap=0)\n";
+        return false;
+    }
+    std::printf("PASS\n");
+    return true;
+}
+
+bool CheckMeshSubdivide(const std::vector<dc::ShapeMeshInput>& shapes,
+                        const std::shared_ptr<dc::TorsoShell>& shell,
+                        const dc::M34 shellBones[6]) {
+    dc::subdivide::BufferLayout lay{};
+    lay.stride = 44;
+    lay.posFloat = true;
+    lay.posHasW = true;
+    lay.uv = 16;
+    lay.normal = 20;
+    lay.tangent = 24;
+    lay.color = 28;
+    lay.skin = 32;
+
+    const dc::V3 coords[8] = {
+        {-10.0f, -6.0f, 0.0f}, {0.0f, -8.0f, 0.0f}, {-10.0f, -6.0f, -20.0f}, {0.0f, -8.0f, -20.0f},
+        {0.0f, -8.0f, 0.0f}, {10.0f, -6.0f, 0.0f}, {0.0f, -8.0f, -20.0f}, {10.0f, -6.0f, -20.0f},
+    };
+    const float uvs[8][2] = {
+        {0.0f, 0.0f}, {0.5f, 0.0f}, {0.0f, 1.0f}, {0.5f, 1.0f},
+        {0.55f, 0.0f}, {1.0f, 0.0f}, {0.55f, 1.0f}, {1.0f, 1.0f},
+    };
+    dc::ShapeMeshInput smi{};
+    smi.name = "seam_test";
+    smi.skinPos.assign(coords, coords + 8);
+    smi.pos = smi.skinPos;
+    smi.normal.assign(8, dc::V3{0.0f, -1.0f, 0.0f});
+    smi.tangent.assign(8, dc::V3{1.0f, 0.0f, 0.0f});
+    smi.anchorWeight = {1, 1, 0, 0, 1, 1, 0, 0};
+    smi.skin.resize(8);
+    for (int i = 0; i < 8; ++i) {
+        smi.skin[i].bone[0] = std::uint16_t(i % 2);
+        smi.skin[i].w[0] = 0.7f;
+        smi.skin[i].bone[1] = std::uint16_t((i + 1) % 3 + 1);
+        smi.skin[i].w[1] = 0.3f;
+    }
+    std::vector<std::uint8_t> bytes(8 * lay.stride, 0);
+    std::vector<std::uint8_t> drivePal(8, 3u);
+    std::vector<std::uint8_t> mirrored(8, 0u);
+    for (int i = 0; i < 8; ++i) {
+        std::uint8_t* vp = bytes.data() + std::size_t(i) * lay.stride;
+        dc::subdivide::WriteBufPos(vp, coords[i], true);
+        const float bx = 0.0f;
+        std::memcpy(vp + 12, &bx, 4);
+        const std::uint16_t huv[2] = {dc::cut::toHalf(uvs[i][0]), dc::cut::toHalf(uvs[i][1])};
+        std::memcpy(vp + lay.uv, huv, 4);
+        vp[lay.normal + 0] = dc::subdivide::PackSNorm8(0.0f);
+        vp[lay.normal + 1] = dc::subdivide::PackSNorm8(-1.0f);
+        vp[lay.normal + 2] = dc::subdivide::PackSNorm8(0.0f);
+        vp[lay.normal + 3] = dc::subdivide::PackSNorm8(0.0f);
+        vp[lay.tangent + 0] = dc::subdivide::PackSNorm8(1.0f);
+        vp[lay.tangent + 1] = dc::subdivide::PackSNorm8(0.0f);
+        vp[lay.tangent + 2] = dc::subdivide::PackSNorm8(0.0f);
+        vp[lay.tangent + 3] = dc::subdivide::PackSNorm8(1.0f);
+        vp[lay.color + 0] = std::uint8_t(100 + i * 10);
+        vp[lay.color + 1] = 128;
+        vp[lay.color + 2] = 200;
+        vp[lay.color + 3] = 255;
+        const std::uint16_t hw[4] = {dc::cut::toHalf(0.7f), dc::cut::toHalf(0.3f), 0, 0};
+        const std::uint8_t bi[4] = {std::uint8_t(i % 2), std::uint8_t((i + 1) % 3 + 1), 0, 0};
+        std::memcpy(vp + lay.skin, hw, 8);
+        std::memcpy(vp + lay.skin + 8, bi, 4);
+    }
+    std::vector<std::vector<std::uint16_t>> partIds = {{
+        0, 2, 1, 1, 2, 3,
+        4, 6, 5, 5, 6, 7
+    }};
+    dc::M34 id{};
+    dc::subdivide::RuntimeResult res0{};
+    if (dc::subdivide::SubdivideRuntimeShape(0, 3, lay, bytes, drivePal, partIds, 0, smi, mirrored, id, res0)) {
+        std::cerr << "FAIL: subdivide level 0 returned true\n";
+        return false;
+    }
+
+    auto bytes1 = bytes;
+    auto pal1 = drivePal;
+    auto smi1 = smi;
+    auto mir1 = mirrored;
+    auto parts1 = partIds;
+    dc::subdivide::RuntimeResult res1{};
+    if (!dc::subdivide::SubdivideRuntimeShape(1, 3, lay, bytes1, pal1, parts1, 0, smi1, mir1, id, res1) ||
+        res1.passes != 1 || res1.newTris != 16 || parts1[0].size() != 48) {
+        std::cerr << "FAIL: subdivide level 1 counts wrong\n";
+        return false;
+    }
+    for (std::uint16_t idx : parts1[0]) {
+        if (idx >= res1.newVerts) { std::cerr << "FAIL: subdivide index out of range\n"; return false; }
+    }
+
+    auto findMid = [&](std::uint32_t a, std::uint32_t b) -> int {
+        for (std::size_t t = 0; t + 2 < parts1[0].size(); t += 3) {
+            if (parts1[0][t] == a) return int(parts1[0][t + 1]);
+        }
+        return -1;
+    };
+    (void)findMid;
+    int seamL = -1, seamR = -1;
+    for (std::uint32_t v = 8; v < res1.newVerts; ++v) {
+        const std::uint8_t* vp = bytes1.data() + std::size_t(v) * lay.stride;
+        std::uint16_t huv[2];
+        std::memcpy(huv, vp + lay.uv, 4);
+        const float u = dc::cut::fromHalf(huv[0]), vv = dc::cut::fromHalf(huv[1]);
+        if (std::fabs(vv - 0.5f) < 0.02f && std::fabs(u - 0.5f) < 0.02f) seamL = int(v);
+        if (std::fabs(vv - 0.5f) < 0.02f && std::fabs(u - 0.55f) < 0.02f) seamR = int(v);
+
+        const dc::V3 nn{dc::subdivide::UnpackSNorm8(vp[lay.normal]),
+                        dc::subdivide::UnpackSNorm8(vp[lay.normal + 1]),
+                        dc::subdivide::UnpackSNorm8(vp[lay.normal + 2])};
+        const dc::V3 tt{dc::subdivide::UnpackSNorm8(vp[lay.tangent]),
+                        dc::subdivide::UnpackSNorm8(vp[lay.tangent + 1]),
+                        dc::subdivide::UnpackSNorm8(vp[lay.tangent + 2])};
+        if (std::fabs(dc::len(nn) - 1.0f) > 0.05f || std::fabs(dc::len(tt) - 1.0f) > 0.05f) {
+            std::cerr << "FAIL: subdivide normal/tangent not unit length\n";
+            return false;
+        }
+        std::uint16_t hw[4];
+        std::memcpy(hw, vp + lay.skin, 8);
+        float wsum = 0.0f;
+        for (int k = 0; k < 4; ++k) wsum += dc::cut::fromHalf(hw[k]);
+        if (std::fabs(wsum - 1.0f) > 0.02f) {
+            std::cerr << "FAIL: subdivide skin weight sum " << wsum << "\n";
+            return false;
+        }
+    }
+    if (seamL < 0 || seamR < 0 || dc::len(smi1.skinPos[seamL] - smi1.skinPos[seamR]) > 1e-4f) {
+        std::cerr << "FAIL: subdivide UV seam cracked or UVs lost\n";
+        return false;
+    }
+
+    auto bytes2 = bytes;
+    auto pal2 = drivePal;
+    auto smi2 = smi;
+    auto mir2 = mirrored;
+    auto parts2 = partIds;
+    dc::subdivide::RuntimeResult res2{};
+    if (!dc::subdivide::SubdivideRuntimeShape(2, 3, lay, bytes2, pal2, parts2, 0, smi2, mir2, id, res2) ||
+        res2.passes != 2 || res2.newTris != 64) {
+        std::cerr << "FAIL: subdivide level 2 counts wrong\n";
+        return false;
+    }
+
+    {
+        dc::ShapeMeshInput big{};
+        const int gw = 51, gh = 21;
+        big.skinPos.resize(std::size_t(gw * gh));
+        for (int r = 0; r < gh; ++r) {
+            for (int c = 0; c < gw; ++c) {
+                big.skinPos[std::size_t(r * gw + c)] = {float(c) * 4.0f, -8.0f, -float(r) * 4.0f};
+            }
+        }
+        big.pos = big.skinPos;
+        big.anchorWeight.assign(big.pos.size(), 0.0f);
+        big.skin.assign(big.pos.size(), dc::BoneSkin4{{0}, {1.0f}});
+        std::vector<std::uint8_t> bigBytes(big.pos.size() * lay.stride, 0);
+        std::vector<std::uint8_t> bigPal(big.pos.size(), 0u);
+        std::vector<std::uint8_t> bigMir;
+        std::vector<std::vector<std::uint16_t>> bigParts(1);
+        for (int r = 0; r + 1 < gh; ++r) {
+            for (int c = 0; c + 1 < gw; ++c) {
+                const auto a = std::uint16_t(r * gw + c);
+                const auto b = std::uint16_t(a + 1);
+                const auto d = std::uint16_t(a + gw);
+                const auto e = std::uint16_t(d + 1);
+                bigParts[0].insert(bigParts[0].end(), {a, d, b, b, d, e});
+            }
+        }
+        dc::subdivide::RuntimeResult bigRes{};
+        if (!dc::subdivide::SubdivideRuntimeShape(3, 3, lay, bigBytes, bigPal, bigParts, 0, big, bigMir, id, bigRes) ||
+            bigRes.newVerts > dc::subdivide::kMaxVerts || bigRes.newTris > dc::subdivide::kMaxTris || bigRes.passes >= 3) {
+            std::cerr << "FAIL: subdivide oversized cap failed (passes=" << bigRes.passes
+                      << " verts=" << bigRes.newVerts << " tris=" << bigRes.newTris << ")\n";
+            return false;
+        }
+    }
+
+    int testedPasses[2]{};
+    for (int lvl = 1; lvl <= 2; ++lvl) {
+        auto sCopy = shapes;
+        auto& s0 = sCopy[0];
+        if (s0.skinPos.empty()) s0.skinPos = s0.pos;
+        if (s0.skin.empty()) s0.skin.assign(s0.pos.size(), dc::BoneSkin4{{0}, {1.0f}});
+        std::vector<float> uv(s0.pos.size() * 2, 0.5f);
+        const int applied = dc::subdivide::SubdividePreviewShape(s0, uv, lvl, 3, id);
+        testedPasses[lvl - 1] = applied;
+        if (applied <= 0) {
+            std::cerr << "FAIL: preview subdivide level " << lvl << " applied 0 passes on real mesh\n";
+            return false;
+        }
+        dc::Fitting fit{};
+        fit.v[dc::Fitting::CollarHeight] = 1.0f;
+        fit.v[dc::Fitting::NeckBothX] = 0.5f;
+        fit.clean();
+        for (std::size_t v = 0; v < s0.pos.size(); ++v) {
+            s0.pos[v] = fit.at(s0.pos[v]);
+        }
+        dc::ClothMesh mesh;
+        dc::ClothMeshInfo info;
+        if (!mesh.build(sCopy, info)) {
+            std::cerr << "FAIL: subdivided ClothMesh::build failed at level " << lvl << ": " << info.err << "\n";
+            return false;
+        }
+        dc::SheetSim sheet;
+        if (!sheet.init(&mesh)) continue;
+        dc::M34 base{};
+        if (mesh.zMax < 80.0f) base.m[2][3] = 114.0f - mesh.zMax;
+        dc::SimParams p{};
+        dc::FrameInput in{};
+        in.hasShell = shell != nullptr;
+        in.shell = shell;
+        in.hasRoot = true;
+        in.hipGearCount = 1;
+        in.hipGear[0].ax[0] = {1, 0, 0};
+        in.hipGear[0].ax[1] = {0, 1, 0};
+        in.hipGear[0].ax[2] = {0, 0, 1};
+        in.hipGear[0].half = {1.8f, 2.2f, 14.0f};
+        in.hipGear[0].tag = 9;
+        dc::FaceContact fc;
+        std::uint32_t capped = 0;
+        bool budgetHit = false;
+        for (int i = 0; i < 60; ++i) {
+            const float dt = 1.0f / 60.0f;
+            dc::M34 body{};
+            in.rootWorld = body;
+            in.spine2World = body.mul(base);
+            for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+            in.hipGear[0].c = in.spine2World.point({-10.0f, -8.5f, -24.0f});
+            in.simTime = float(i) * dt;
+            dc::StepStats st{};
+            sheet.step(dt, in, p, st);
+            sheet.writeLocal(fc.pos, fc.normal);
+            dc::StepStats fcSt{};
+            fc.solve(mesh, in, p, dt, fcSt);
+            if (!CheckFinite(fc.pos, "subdiv-fc")) return false;
+            capped += fcSt.faceCapped;
+            budgetHit |= fcSt.faceBudgetHit;
+        }
+        if (budgetHit || capped > 0) {
+            std::cerr << "FAIL: subdivided level " << lvl << " FaceContact budgetHit=" << budgetHit
+                      << " capped=" << capped << "\n";
+            return false;
+        }
+    }
+    std::printf("  Mesh subdivide (seam/skin/cap + real 1x=%d/2x=%d): PASS\n", testedPasses[0], testedPasses[1]);
+    return true;
+}
+
+bool CheckTiltedScabbardDrape(const std::vector<dc::ShapeMeshInput>& shapes,
+                              const std::shared_ptr<dc::TorsoShell>& shell,
+                              const dc::M34 shellBones[6]) {
+    const dc::V3 p0{-12.0f, -2.0f, 18.0f};
+    const dc::V3 pEnd{-10.5f, -24.0f, -14.0f};
+    const dc::V3 major = dc::unitOr(pEnd - p0, {0.04f, -0.57f, -0.82f});
+    const dc::V3 side = dc::unitOr(dc::cross({0.0f, 1.0f, 0.0f}, major), {1.0f, 0.0f, 0.0f});
+    const dc::V3 thick = dc::unitOr(dc::cross(major, side), {0.0f, 1.0f, 0.0f});
+    const dc::V3 centers[3] = {
+        p0 + (pEnd - p0) * (1.0f / 6.0f),
+        p0 + (pEnd - p0) * (3.0f / 6.0f),
+        p0 + (pEnd - p0) * (5.0f / 6.0f),
+    };
+    const dc::V3 halves[3] = {
+        {2.2f, 1.8f, 6.8f},
+        {1.8f, 1.4f, 6.8f},
+        {1.6f, 1.2f, 6.8f},
+    };
+    auto inScbRegion = [](const dc::V3& r) {
+        return r.x <= -4.0f && r.z >= -22.0f && r.z <= 22.0f;
+    };
+    auto probeClearance = [&](const dc::ClothMesh& mesh, const std::vector<dc::V3>& pos,
+                              const dc::V3& shift, int& probeHits, float& worstClear) {
+        const dc::V3 a = p0 + shift;
+        const dc::V3 b = pEnd + shift;
+        const float abx = b.x - a.x, abz = b.z - a.z, ab2 = abx * abx + abz * abz;
+        if (ab2 <= 1e-4f) return;
+        for (std::size_t v = 0; v < pos.size(); ++v) {
+            if (mesh.freeWeight[v] <= 0.0f || mesh.restPos[v].y >= -1.0f) continue;
+            const float s = std::clamp(((pos[v].x - a.x) * abx + (pos[v].z - a.z) * abz) / ab2, 0.0f, 1.0f);
+            if (s < 0.45f) continue;
+            const dc::V3 Q = a + (b - a) * s;
+            const float dXZ = std::hypot(pos[v].x - Q.x, pos[v].z - Q.z);
+            if (dXZ <= 2.2f) {
+                ++probeHits;
+                worstClear = std::min(worstClear, Q.y - pos[v].y);
+            }
+        }
+    };
+
+    dc::M34 id{};
+    bool ok = true;
+    for (int lvl = 0; lvl <= 1; ++lvl) {
+        auto sCopy = shapes;
+        if (lvl > 0) {
+            auto& s0 = sCopy[0];
+            if (s0.skinPos.empty()) s0.skinPos = s0.pos;
+            if (s0.skin.empty()) s0.skin.assign(s0.pos.size(), dc::BoneSkin4{{0}, {1.0f}});
+            std::vector<float> uv(s0.pos.size() * 2, 0.5f);
+            if (dc::subdivide::SubdividePreviewShape(s0, uv, lvl, 3, id) <= 0) return false;
+        }
+        dc::ClothMesh mesh;
+        dc::ClothMeshInfo info;
+        if (!mesh.build(sCopy, info)) return false;
+        dc::SheetSim sheet;
+        if (!sheet.init(&mesh)) return true;
+
+        dc::M34 base{};
+        if (mesh.zMax < 80.0f) base.m[2][3] = 114.0f - mesh.zMax;
+        dc::SimParams p{};
+        dc::FrameInput in{};
+        in.hasShell = shell != nullptr;
+        in.shell = shell;
+        in.hasRoot = true;
+        in.hipGearCount = 3;
+        for (int g = 0; g < 3; ++g) {
+            in.hipGear[g].ax[0] = side;
+            in.hipGear[g].ax[1] = thick;
+            in.hipGear[g].ax[2] = major;
+            in.hipGear[g].half = halves[g];
+            in.hipGear[g].tag = 9;
+        }
+
+        float baseWindJit = 0.0f;
+        {
+            in.hipGearCount = 0;
+            in.wetness = 0.0f;
+            in.windWorld = {0.0f, 45.0f, 0.0f};
+            std::vector<dc::V3> basePos, baseNrm, basePrev;
+            for (int i = 0; i < 120; ++i) {
+                const float dt = 1.0f / 60.0f;
+                dc::M34 body{};
+                in.rootWorld = body;
+                in.spine2World = body.mul(base);
+                for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+                in.simTime = float(i) * dt;
+                dc::StepStats st{};
+                sheet.step(dt, in, p, st);
+                sheet.writeLocal(basePos, baseNrm);
+                if (i >= 60 && basePrev.size() == basePos.size()) {
+                    for (std::size_t v = 0; v < basePos.size(); ++v) {
+                        if (mesh.freeWeight[v] <= 0.0f || !inScbRegion(mesh.restPos[v])) continue;
+                        baseWindJit = std::max(baseWindJit, dc::len(basePos[v] - basePrev[v]));
+                    }
+                }
+                basePrev = basePos;
+            }
+            sheet.reset();
+            in.hipGearCount = 3;
+        }
+
+        dc::FaceContact fc;
+        std::vector<dc::V3> prevPos;
+        std::uint32_t capped = 0;
+        std::uint64_t beltSum = 0;
+        int probeHitsA = 0, worstFrame = -1;
+        std::size_t worstV = 0;
+        float maxJitPress = 0.0f, worstClear = 1e9f, maxSlope = 0.0f;
+        in.wetness = 0.0f;
+        for (int i = 0; i < 120; ++i) {
+            const float dt = 1.0f / 60.0f;
+            const float sway = 0.4f * std::sin(float(i) * 0.14f);
+            const dc::V3 shift{sway, sway * 0.5f, 0.0f};
+            dc::M34 body{};
+            in.rootWorld = body;
+            in.spine2World = body.mul(base);
+            for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+            for (int g = 0; g < 3; ++g) {
+                in.hipGear[g].c = in.spine2World.point(centers[g] + shift);
+            }
+            in.windWorld = {0.0f, 45.0f, 0.0f};
+            in.simTime = float(i) * dt;
+            dc::StepStats st{};
+            sheet.step(dt, in, p, st);
+            sheet.writeLocal(fc.pos, fc.normal);
+            dc::StepStats fcSt{};
+            fc.solve(mesh, in, p, dt, fcSt);
+            if (!CheckFinite(fc.pos, "tilted-scabbard")) return false;
+            if (i >= 60) {
+                capped += fcSt.faceCapped;
+                beltSum += fcSt.beltHits;
+                if (prevPos.size() == fc.pos.size()) {
+                    for (std::size_t v = 0; v < fc.pos.size(); ++v) {
+                        if (mesh.freeWeight[v] <= 0.0f || !inScbRegion(mesh.restPos[v])) continue;
+                        const float mv = dc::len(fc.pos[v] - prevPos[v]);
+                        if (mv > maxJitPress) {
+                            maxJitPress = mv;
+                            worstFrame = i;
+                            worstV = v;
+                        }
+                    }
+                }
+                probeClearance(mesh, fc.pos, shift, probeHitsA, worstClear);
+                for (const auto& e : mesh.structEdges) {
+                    if (mesh.freeWeight[e.a] <= 0.0f || mesh.freeWeight[e.b] <= 0.0f) continue;
+                    if (!inScbRegion(mesh.restPos[e.a]) && !inScbRegion(mesh.restPos[e.b])) continue;
+                    if (std::fabs(mesh.restPos[e.a].z - mesh.restPos[e.b].z) >= 0.65f * e.restLen) continue;
+                    const float slope = std::fabs(fc.pos[e.a].y - fc.pos[e.b].y) / std::max(e.restLen, 1.0f);
+                    maxSlope = std::max(maxSlope, slope);
+                }
+            }
+            prevPos = fc.pos;
+        }
+        const float avgBelt = float(beltSum) / 60.0f;
+
+        sheet.reset();
+        fc.clear();
+        prevPos.clear();
+        std::uint32_t capStill = 0;
+        std::uint64_t beltSumStill = 0;
+        int probeHitsB = 0;
+        float maxJitStill = 0.0f, clearStill = 1e9f, maxSlopeStill = 0.0f;
+        in.wetness = 1.0f;
+        for (int i = 0; i < 120; ++i) {
+            const float dt = 1.0f / 60.0f;
+            dc::M34 body{};
+            in.rootWorld = body;
+            in.spine2World = body.mul(base);
+            for (int k = 0; k < 6; ++k) in.shellBones[k] = body.mul(shellBones[k]);
+            for (int g = 0; g < 3; ++g) in.hipGear[g].c = in.spine2World.point(centers[g]);
+            in.windWorld = {};
+            in.simTime = float(i) * dt;
+            dc::StepStats st{};
+            sheet.step(dt, in, p, st);
+            sheet.writeLocal(fc.pos, fc.normal);
+            dc::StepStats fcSt{};
+            fc.solve(mesh, in, p, dt, fcSt);
+            if (!CheckFinite(fc.pos, "tilted-scabbard-still")) return false;
+            if (i >= 60) {
+                capStill += fcSt.faceCapped;
+                beltSumStill += fcSt.beltHits;
+                if (prevPos.size() == fc.pos.size()) {
+                    for (std::size_t v = 0; v < fc.pos.size(); ++v) {
+                        if (mesh.freeWeight[v] <= 0.0f || !inScbRegion(mesh.restPos[v])) continue;
+                        maxJitStill = std::max(maxJitStill, dc::len(fc.pos[v] - prevPos[v]));
+                    }
+                }
+                probeClearance(mesh, fc.pos, dc::V3{}, probeHitsB, clearStill);
+                for (const auto& e : mesh.structEdges) {
+                    if (mesh.freeWeight[e.a] <= 0.0f || mesh.freeWeight[e.b] <= 0.0f) continue;
+                    if (!inScbRegion(mesh.restPos[e.a]) && !inScbRegion(mesh.restPos[e.b])) continue;
+                    if (std::fabs(mesh.restPos[e.a].z - mesh.restPos[e.b].z) >= 0.65f * e.restLen) continue;
+                    const float slope = std::fabs(fc.pos[e.a].y - fc.pos[e.b].y) / std::max(e.restLen, 1.0f);
+                    maxSlopeStill = std::max(maxSlopeStill, slope);
+                }
+            }
+            prevPos = fc.pos;
+        }
+        const float avgBeltStill = float(beltSumStill) / 60.0f;
+
+        sheet.reset();
+        fc.clear();
+        std::size_t drawnCount = 0;
+        std::uint32_t capC = 0;
+        float maxHemJit = 0.0f, maxHemAccel = 0.0f;
+        {
+            auto backArmour = std::make_shared<dc::ArmourSurface>();
+            dc::BoneSkin4 bw{};
+            bw.bone[0] = 0;
+            bw.w[0] = 1.0f;
+            backArmour->points = {
+                {{-10.0f, -8.0f, -10.0f}, bw, 1, 0},
+                {{ 10.0f, -8.0f, -10.0f}, bw, 1, 1},
+                {{ 10.0f, -8.0f,  45.0f}, bw, 1, 2},
+                {{-10.0f, -8.0f,  45.0f}, bw, 1, 3},
+            };
+            backArmour->indices = {0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2};
+
+            dc::SimParams pC = p;
+            pC.gravity = 0.9f;
+            pC.bendStiffness = 0.0f;
+            pC.damping = 0.4f;
+            pC.inertia = 1.0f;
+            pC.restFollow = 0.0f;
+            pC.windResponse = 1.35f;
+            pC.gustStrength = 0.55f;
+            pC.gustFreq = 2.0f;
+            pC.shoulderClampHeight = 22.5f;
+            pC.bodyMargin = 0.9f;
+            pC.limbMargin = 0.85f;
+            pC.gearMargin = 0.55f;
+            pC.steadyShoulders = true;
+            pC.faceContacts = true;
+
+            const dc::V3 c0{-14.5f, -4.0f, 10.0f};
+            const dc::V3 cEnd{-17.0f, -24.0f, -28.0f};
+            const dc::V3 cMajor = dc::unitOr(cEnd - c0, {0.0f, -0.5f, -0.86f});
+            const dc::V3 cSide = dc::unitOr(dc::cross({0.0f, 1.0f, 0.0f}, cMajor), {1.0f, 0.0f, 0.0f});
+            const dc::V3 cThick = dc::unitOr(dc::cross(cMajor, cSide), {0.0f, 1.0f, 0.0f});
+            const dc::V3 cCenters[3] = {
+                c0 + (cEnd - c0) * (1.0f / 6.0f),
+                c0 + (cEnd - c0) * (3.0f / 6.0f),
+                c0 + (cEnd - c0) * (5.0f / 6.0f),
+            };
+            const dc::V3 cHalves[3] = {
+                {2.2f, 1.8f, 7.2f},
+                {1.8f, 1.4f, 7.2f},
+                {1.6f, 1.2f, 7.2f},
+            };
+
+            const auto& drawVerts = mesh.shapes[0].verts;
+            if (sCopy[0].pos.size() != drawVerts.size()) {
+                std::cerr << "FAIL: Case C drawRestSkin size mismatch (" << sCopy[0].pos.size()
+                          << " vs " << drawVerts.size() << ")\n";
+                return false;
+            }
+            std::vector<dc::BoneSkin4> drawWeights(drawVerts.size(), bw);
+            std::vector<dc::V3> drawRestSkin = sCopy[0].pos;
+            fc.keepDrawn = true;
+            fc.refToSkin = dc::M34{};
+            const dc::MaskPose draw{drawWeights, &drawRestSkin, true, false, false,
+                                    nullptr, false, nullptr, nullptr, &drawRestSkin};
+
+            dc::FrameInput inC{};
+            inC.hasShell = shell != nullptr;
+            inC.shell = shell;
+            inC.armour = backArmour;
+            inC.hasRoot = true;
+            inC.wetness = 0.90f;
+            inC.windWorld = {22.0f, 68.0f, 0.0f};
+            inC.hipGearCount = 3;
+            for (int g = 0; g < 3; ++g) {
+                inC.hipGear[g].ax[0] = cSide;
+                inC.hipGear[g].ax[1] = cThick;
+                inC.hipGear[g].ax[2] = cMajor;
+                inC.hipGear[g].half = cHalves[g];
+                inC.hipGear[g].tag = 9;
+            }
+
+            std::vector<dc::V3> prev1, prev2;
+            for (int i = 0; i < 180; ++i) {
+                const float dt = 1.0f / 60.0f;
+                const float sway = 0.45f * std::sin(float(i) * 0.14f);
+                const dc::V3 shift{sway, sway * 0.5f, 0.0f};
+                dc::M34 body{};
+                inC.rootWorld = body;
+                inC.spine2World = body.mul(base);
+                inC.boneMats = &inC.spine2World;
+                inC.boneMatCount = 1;
+                inC.armourMats = {inC.spine2World};
+                for (int k = 0; k < 6; ++k) inC.shellBones[k] = body.mul(shellBones[k]);
+                for (int g = 0; g < 3; ++g) inC.hipGear[g].c = inC.spine2World.point(cCenters[g] + shift);
+                inC.simTime = float(i) * dt;
+                dc::StepStats st{};
+                sheet.step(dt, inC, pC, st);
+                sheet.writeLocal(fc.pos, fc.normal);
+                dc::StepStats fcSt{};
+                fc.solve(mesh, inC, pC, dt, fcSt, &draw);
+                if (!CheckFinite(fc.pos, "tilted-scabbard-guardback") || !CheckFinite(fc.drawn, "tilted-scabbard-drawn")) return false;
+                drawnCount = fc.drawn.size();
+                if (i >= 60) {
+                    capC += fcSt.faceCapped;
+                    if (prev1.size() == fc.drawn.size()) {
+                        for (std::size_t v = 0; v < fc.drawn.size(); ++v) {
+                            if (drawVerts[v].freeWeight <= 0.0f || drawRestSkin[v].x > -4.0f || drawRestSkin[v].z > 15.0f) continue;
+                            maxHemJit = std::max(maxHemJit, dc::len(fc.drawn[v] - prev1[v]));
+                            if (prev2.size() == fc.drawn.size()) {
+                                maxHemAccel = std::max(maxHemAccel, dc::len(fc.drawn[v] - prev1[v] * 2.0f + prev2[v]));
+                            }
+                        }
+                    }
+                }
+                prev2.swap(prev1);
+                prev1 = fc.drawn;
+            }
+            fc.keepDrawn = false;
+        }
+
+        const float jitPressLim = std::min(0.60f, std::max(0.45f, baseWindJit + 0.15f));
+        std::printf("  Tilted scabbard drape (subdiv=%d: cap=%u/%u, avgBelt=%.2f/%.2f, probe=%d/%d, clear=%.2f/%.2f, jit=%.3f(base=%.3f f=%d v=%zu)/%.3f, slope=%.2f/%.2f, guardBack(drawn=%zu cap=%u hemJit=%.3f hemAcc=%.3f)): ",
+                    lvl, capped, capStill, avgBelt, avgBeltStill, probeHitsA, probeHitsB,
+                    worstClear, clearStill, maxJitPress, baseWindJit, worstFrame, worstV, maxJitStill, maxSlope, maxSlopeStill,
+                    drawnCount, capC, maxHemJit, maxHemAccel);
+        if (capped > 0 || capStill > 0 || avgBelt > 5.0f || avgBeltStill > 5.0f ||
+            probeHitsA <= 0 || probeHitsB <= 0 ||
+            worstClear < 1.5f || clearStill < 1.5f ||
+            maxJitPress >= jitPressLim || maxJitStill >= 0.16f ||
+            maxSlope > 1.25f || maxSlopeStill > 1.25f ||
+            drawnCount != mesh.shapes[0].verts.size() || capC > 0 ||
+            maxHemJit >= 0.50f || maxHemAccel >= 0.35f) {
+            std::printf("FAIL\n");
+            std::cerr << "FAIL: tilted scabbard check failed (cap=0/0, avgBelt<=5/5, probe>0/0, clear>=1.5/1.5, jit<"
+                      << jitPressLim << "/0.16, slope<=1.25/1.25, guardBack cap=0 hemJit<0.50 hemAcc<0.35)";
+            if (worstV < mesh.restPos.size() && worstV < fc.pos.size()) {
+                const dc::V3& rp = mesh.restPos[worstV];
+                const dc::V3& fp = fc.pos[worstV];
+                std::cerr << " worstV=" << worstV << " rest=(" << rp.x << "," << rp.y << "," << rp.z
+                          << ") pos=(" << fp.x << "," << fp.y << "," << fp.z << ")";
+            }
+            std::cerr << "\n";
+            ok = false;
+            continue;
+        }
+        std::printf("PASS\n");
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     const fs::path dataDir = argc > 1 ? fs::path(argv[1]) : fs::path("tests/data");
     dc::M34 shellBones[6]{};
@@ -2274,29 +3706,38 @@ int main(int argc, char** argv) {
     }
 
     int tested = 0;
-    const bool drapeOk=CheckDrape();
-    std::printf("Shoulder fit, spikes, hood and swinging skirt: %s\n",drapeOk ? "PASS" : "FAIL");
-    const bool liningOk=CheckAnimatedLining();
-    std::printf("  Animated double-sided lining, seams and release: %s\n",liningOk?"PASS":"FAIL");
-    const bool masksOk=CheckAnimatedMasks();
-    std::printf("  Animated armour masks, clearance, pinned collar, tuck and release: %s\n",masksOk?"PASS":"FAIL");
-    const bool poseOk=CheckPoseClearance();
-    std::printf("  Partition indices, SIMD, back, neck and head: %s\n",poseOk?"PASS":"FAIL");
-    const bool surfaceOk=CheckPosedSurface();
-    std::printf("  Unmasked pinned shoulder and animated skirt: %s\n",surfaceOk?"PASS":"FAIL");
-    const bool peltOk=CheckPeltAndStrain();
-    std::printf("  Moving pelt, visibility and draw strain: %s\n",peltOk?"PASS":"FAIL");
-    const bool repairOk=CheckCapeRepairs();
-    std::printf("  Cape holes, matching rims, palette and restoration: %s\n",repairOk?"PASS":"FAIL");
-    const bool islandOk=CheckEnclosedArmour();
-    std::printf("  Enclosed armour on original and repaired cloth: %s\n",islandOk?"PASS":"FAIL");
-    bool allOk = surfaceOk && islandOk && repairOk && peltOk && poseOk && masksOk && liningOk && CheckFaceContacts() && CheckCollarContacts() && drapeOk;
-    std::printf("  Armour edge, moving belt and release: %s\n",allOk?"PASS":"FAILED");
-    auto dragon=dataDir.parent_path()/"motion_data"/"imperialdragon.dcmesh";
-    if (fs::exists(dragon)) {
-        const bool ok=CheckBindFit(dragon);
-        std::printf("  Spine2 shoulder fit: %s\n",ok?"PASS":"FAILED");
-        allOk &= ok;
+    const bool physics = argc > 2 && std::string(argv[2]) == "physics";
+    const bool motion = argc > 2 && std::string(argv[2]) == "motion";
+    bool allOk = true;
+    if (!physics) {
+        const bool drapeOk=CheckPadSides() && CheckDrape();
+        std::printf("Shoulder fit, spikes, hood and swinging skirt: %s\n",drapeOk ? "PASS" : "FAIL");
+        const bool liningOk=CheckAnimatedLining();
+        std::printf("  Animated double-sided lining, seams and release: %s\n",liningOk?"PASS":"FAIL");
+        const bool masksOk=CheckAnimatedMasks();
+        std::printf("  Animated armour masks, clearance, pinned collar, tuck and release: %s\n",masksOk?"PASS":"FAIL");
+        const bool poseOk=CheckPoseClearance();
+        std::printf("  Partition indices, SIMD, back, neck and head: %s\n",poseOk?"PASS":"FAIL");
+        const bool surfaceOk=CheckPosedSurface();
+        std::printf("  Unmasked pinned shoulder and animated skirt: %s\n",surfaceOk?"PASS":"FAIL");
+        const bool peltOk=CheckPeltAndStrain();
+        std::printf("  Moving pelt, visibility and draw strain: %s\n",peltOk?"PASS":"FAIL");
+        const bool repairOk=CheckCapeRepairs();
+        std::printf("  Cape holes, matching rims, palette and restoration: %s\n",repairOk?"PASS":"FAIL");
+        const bool islandOk=CheckEnclosedArmour();
+        std::printf("  Enclosed armour on original and repaired cloth: %s\n",islandOk?"PASS":"FAIL");
+        const bool hoodOk=CheckHoodedCape();
+        std::printf("  Hood up, hood down, pendant: %s\n",hoodOk?"PASS":"FAIL");
+        const bool gearOk=CheckGearFit();
+        std::printf("  Back gear, layers and release: %s\n",gearOk?"PASS":"FAILED");
+        allOk = gearOk && hoodOk && surfaceOk && islandOk && repairOk && peltOk && poseOk && masksOk && liningOk && CheckFaceContacts() && CheckCollarContacts() && drapeOk;
+        std::printf("  Armour edge, moving belt and release: %s\n",allOk?"PASS":"FAILED");
+        auto dragon=dataDir.parent_path()/"motion_data"/"imperialdragon.dcmesh";
+        if (fs::exists(dragon)) {
+            const bool ok=CheckBindFit(dragon);
+            std::printf("  Spine2 shoulder fit: %s\n",ok?"PASS":"FAILED");
+            allOk &= ok;
+        }
     }
     if (fs::exists(dataDir)) {
         for (const auto& ent : fs::directory_iterator(dataDir)) {
@@ -2306,19 +3747,28 @@ int main(int argc, char** argv) {
                 std::cerr << "FAIL: could not load " << ent.path().string() << "\n";
                 return 1;
             }
-            if (!(argc > 2 && std::string(argv[2]) == "motion")) {
+            if (!physics && !motion) {
                 allOk &= RunSuiteOnMesh(ent.path().stem().string(), shapes, shell, shellBones);
             }
             allOk &= RunMotionBench(ent.path().stem().string(), shapes, shell, shellBones);
             allOk &= RunSheetBench(ent.path().stem().string(), shapes, shell, shellBones, true);
             allOk &= RunSheetBench(ent.path().stem().string(), shapes, shell, shellBones, false);
             allOk &= RunPauseBench(ent.path().stem().string(), shapes, shell, shellBones);
-            allOk &= RunLivePinnedCheck(ent.path().stem().string(), shapes);
+            if (!physics) allOk &= RunLivePinnedCheck(ent.path().stem().string(), shapes);
+            if (!physics && tested == 0) {
+                allOk &= CheckAntiJitterAndSwing(shapes, shell, shellBones);
+                allOk &= CheckUnderwaterAndWetSmoothness(shapes, shell, shellBones);
+                allOk &= CheckMeshSubdivide(shapes, shell, shellBones);
+                allOk &= CheckTiltedScabbardDrape(shapes, shell, shellBones);
+            }
             ++tested;
         }
     }
-    if (!(argc > 2 && std::string(argv[2]) == "motion")) allOk &= RunRigBench();
-    allOk &= RunLegArmourCheck();
+    if (!motion) allOk &= RunRigBench();
+    if (!physics) allOk &= RunLegArmourCheck();
+    allOk &= RunLandingCheck();
+    allOk &= CheckHipScabbardAndCollarFit();
+    allOk &= CheckWetTimeSkip();
     if (tested == 0) {
         std::cerr << "FAIL: no .dcmesh files found in " << dataDir.string() << "\n";
         return 1;

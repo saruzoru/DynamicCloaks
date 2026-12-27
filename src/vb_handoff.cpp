@@ -136,6 +136,8 @@ struct Access {
     static std::vector<std::uint8_t>& Pending(Queue& q) { return q.pending_; }
     static std::vector<std::uint8_t>& Taken(Queue& q) { return q.taken_; }
     static bool& Closed(Queue& q) { return q.closed_; }
+    static std::mutex& Producer(Queue& q) { return q.prodMx_; }
+    static std::vector<std::uint8_t>& Build(Queue& q) { return q.build_; }
     static void Release(Queue& q) {
         if (q.released_) return;
         q.released_ = true;
@@ -154,8 +156,21 @@ void Queue::publish(const std::uint8_t* data, std::size_t size) {
     pending_.swap(build_);
 }
 
-std::shared_ptr<Queue> Open(void* target, ReleaseFn release) {
-    auto q = std::make_shared<Queue>(target, release);
+void PublishTogether(const std::vector<Packet>& packets) {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(packets.size());
+    for (const auto& p : packets) {
+        locks.emplace_back(Access::Producer(*p.queue));
+        Access::Build(*p.queue).assign(p.data, p.data + p.size);
+    }
+    std::lock_guard lk(Mx());
+    for (const auto& p : packets) {
+        if (p.size && !Access::Closed(*p.queue)) Access::Pending(*p.queue).swap(Access::Build(*p.queue));
+    }
+}
+
+std::shared_ptr<Queue> Open(void* target, ReleaseFn release, std::uint32_t offset) {
+    auto q = std::make_shared<Queue>(target, release, offset);
     std::lock_guard lk(Mx());
     Registry().push_back(q);
     return q;
@@ -191,7 +206,7 @@ FlushStats Flush(const UploadFn& upload, const ReadOps& read) {
     for (auto& q : work) {
         auto& bytes = Access::Taken(*q);
         if (!bytes.empty()) {
-            if (upload && upload(q->target(), bytes.data(), std::uint32_t(bytes.size()))) {
+            if (upload && upload(q->target(), bytes.data(), std::uint32_t(bytes.size()), q->offset())) {
                 st.bytes += bytes.size();
             } else {
                 ++st.dropped;
@@ -233,7 +248,7 @@ void Drain(Queue& q, const UploadFn& upload) {
     }
     auto& bytes = Access::Taken(q);
     if (!bytes.empty()) {
-        if (upload) upload(q.target(), bytes.data(), std::uint32_t(bytes.size()));
+        if (upload) upload(q.target(), bytes.data(), std::uint32_t(bytes.size()), q.offset());
         bytes.clear();
     }
 }

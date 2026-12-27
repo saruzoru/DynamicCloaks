@@ -23,6 +23,7 @@ struct GlobalEnv {
     float rainIntensity = 0.0f;
     float skyExposure = 1.0f;
     float playerHeat = 0.0f;
+    float timeSkipSeconds = 0.0f;
 };
 
 inline constexpr std::size_t kBodyBoneCount = 18;
@@ -31,6 +32,7 @@ struct ActorEnvCache {
     const void* root = nullptr;
     std::array<RE::NiPointer<RE::NiAVObject>, kBodyBoneCount> bones{};
     float wetness = 0.0f;
+    float pendingWetSkip = 0.0f;
     float planeTimer = 99.0f;
     std::uint32_t planeRejects = 0;
 
@@ -53,7 +55,7 @@ float UpdateActorWetness(RE::Actor* actor, bool isPlayer, ActorEnvCache& cache, 
 void GatherBody(RE::Actor* actor, ActorEnvCache& cache, const Config& cfg, std::vector<dc::Capsule>& out,
                 const float* legArmour = nullptr);
 
-void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const Config& cfg, std::vector<dc::Plane>& out);
+void GatherWorldPlanes(RE::Actor* actor, ActorEnvCache& cache, float dt, const Config& cfg, float torsoZ, std::vector<dc::Plane>& out);
 
 float WaterZ(RE::Actor* actor);
 

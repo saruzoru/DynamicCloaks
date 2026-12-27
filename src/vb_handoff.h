@@ -16,13 +16,14 @@ using ReleaseFn = void (*)(void*);
 
 class Queue {
 public:
-    Queue(void* target, ReleaseFn release) : target_(target), release_(release) {}
+    Queue(void* target, ReleaseFn release, std::uint32_t offset) : target_(target), release_(release), offset_(offset) {}
     ~Queue();
     Queue(const Queue&) = delete;
     Queue& operator=(const Queue&) = delete;
 
     void publish(const std::uint8_t* data, std::size_t size);
     void* target() const { return target_; }
+    std::uint32_t offset() const { return offset_; }
 
 private:
     friend struct Access;
@@ -33,6 +34,7 @@ private:
     bool closed_ = false;
     void* const target_;
     const ReleaseFn release_;
+    const std::uint32_t offset_;
     bool released_ = false;
 };
 
@@ -48,11 +50,18 @@ struct Readback {
     std::atomic<int> state{0};
 };
 
-std::shared_ptr<Queue> Open(void* target, ReleaseFn release);
+std::shared_ptr<Queue> Open(void* target, ReleaseFn release, std::uint32_t offset = 0);
+
+struct Packet {
+    Queue* queue = nullptr;
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+};
+void PublishTogether(const std::vector<Packet>& packets);
 void Close(Queue& q);
 std::shared_ptr<Readback> RequestReadback(void* src, ReleaseFn release);
 
-using UploadFn = std::function<bool(void*, const std::uint8_t*, std::uint32_t)>;
+using UploadFn = std::function<bool(void*, const std::uint8_t*, std::uint32_t size, std::uint32_t offset)>;
 
 enum class ReadPoll { kPending, kDone, kFailed };
 

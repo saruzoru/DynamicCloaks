@@ -19,11 +19,13 @@ struct CloakGroup {
 
     bool layered = false;
 
+    Setup set;
+
     std::vector<RE::NiPointer<RE::BSTriShape>> shapes;
 };
 
 bool IsCloakSlot(int slot);
-std::string ItemKeyForBlacklist(const RE::TESForm* item);
+std::string ItemKey(const RE::TESForm* item);
 
 bool IsCloakItem(RE::TESForm* item, int slot, const Config& cfg);
 bool IsBackpackItem(RE::TESForm* item, int slot, const Config& cfg);
@@ -35,5 +37,9 @@ bool IsFurCloak(const CloakGroup& group, const Config& cfg);
 bool IsExcludedShapeName(const char* name, const Config& cfg);
 
 void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& out);
+
+bool ModelCape(RE::NiAVObject* model, bool builtIn, const Config& cfg, CloakGroup& out);
+
+int HideSecondCopies(RE::Actor* actor, const Config& cfg);
 
 }

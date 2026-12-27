@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "pch.h"
+#include "gear_fit.h"
 #include "shell_game.h"
+#include "preview_game.h"
 #include "face_contact.h"
 #include "vb_bridge.h"
 #include "cloak_detect.h"
@@ -270,7 +272,7 @@ struct FlapLink {
 
 struct BakeJob {
     unsigned globalPalettes=0;
-    std::uint64_t fingerprint = 0;
+    std::uint64_t fingerprint = 0, body = 0;
     std::shared_ptr<dc::ArmourSurface> surface = std::make_shared<dc::ArmourSurface>();
     bool hasBind = false;
     dc::M34 bind[kBones]{};
@@ -656,9 +658,12 @@ struct GearItem {
     std::string name;
     std::uint32_t tag = 0;
     bool isBackpack = false;
+    bool isScabbard = false;
     bool tried = false;
     bool waitingReadback = false;
     bool hasBox = false;
+
+    RE::NiPointer<RE::NiAVObject> bone;
     bool onBack = false;
     bool decided = false;
     std::uint8_t flipFrames = 0;
@@ -667,6 +672,10 @@ struct GearItem {
     bool hasSavedBase = false;
     RE::NiPoint3 baseLocalTrans{};
     float curOffset = 0.0f;
+    bool quiver=false, longWeapon=false, newMount=true;
+    float startOffset=0.f;
+    std::vector<dc::V3> mountPoints;
+    dc::V3 desiredSide{},localSide{};
 };
 
 void ReleaseGearD3DBuf(void* p) {
@@ -709,15 +718,36 @@ bool IsHeldInHand(RE::NiAVObject* obj) {
     return false;
 }
 
+int CarryingBone(RE::NiSkinInstance* skin) {
+    if (!skin || !skin->skinData || !skin->bones) return -1;
+    const std::uint32_t nb = skin->skinData->GetBoneCount();
+    static constexpr const char* kTorso[] = {"NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]"};
+    for (const char* want : kTorso)
+        for (std::uint32_t b = 0; b < nb; ++b)
+            if (skin->bones[b] && skin->bones[b]->name.c_str() && _stricmp(skin->bones[b]->name.c_str(), want) == 0) return int(b);
+    return -1;
+}
+
 void GatherLocalSamples(RE::NiAVObject* obj, const dc::M34& toItem, int depth, std::vector<dc::V3>& pts,
-                        bool& anyWaiting) {
+                        bool& anyWaiting, RE::NiPointer<RE::NiAVObject>& bone) {
     if (!obj || depth > 12 || pts.size() >= 1024 || obj->GetAppCulled() ||
         obj->GetFlags().any(RE::NiAVObject::Flag::kHidden)) {
         return;
     }
-    const dc::M34 cur = toItem.mul(ToM34(obj->local));
+    dc::M34 cur = toItem.mul(ToM34(obj->local));
     if (auto* tri = obj->AsTriShape()) {
         const auto& grd = tri->GetGeometryRuntimeData();
+        if (const int carry = CarryingBone(grd.skinInstance.get()); carry >= 0) {
+            auto* b = grd.skinInstance->bones[carry];
+            if (!bone) {
+                bone.reset(b);
+                pts.clear();
+            }
+            if (bone.get() != b) return;
+            cur = ToM34(grd.skinInstance->skinData->GetBoneDataSkinToBone(std::uint32_t(carry)));
+        } else if (bone) {
+            return;
+        }
         if (grd.shaderProperty && !tri->AsDynamicTriShape()) {
             const auto& rd = tri->GetTrishapeRuntimeData();
             const RE::BSGraphics::TriShape* gdata = nullptr;
@@ -787,7 +817,7 @@ void GatherLocalSamples(RE::NiAVObject* obj, const dc::M34& toItem, int depth, s
         return;
     }
     if (auto* n = obj->AsNode()) {
-        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), cur, depth + 1, pts, anyWaiting);
+        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), cur, depth + 1, pts, anyWaiting, bone);
     }
 }
 
@@ -805,12 +835,13 @@ void ComputeGearBox(GearItem& it) {
     std::vector<dc::V3> pts;
     pts.reserve(256);
     bool anyWaiting = false;
+    it.bone.reset();
     if (auto* n = node->AsNode()) {
-        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), dc::M34{}, 0, pts, anyWaiting);
+        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), dc::M34{}, 0, pts, anyWaiting, it.bone);
     } else {
         dc::M34 invLocal{};
         if (dc::invertAffine(ToM34(node->local),invLocal))
-            GatherLocalSamples(node, invLocal, 0, pts, anyWaiting);
+            GatherLocalSamples(node, invLocal, 0, pts, anyWaiting, it.bone);
     }
     if (anyWaiting) {
         it.waitingReadback = true;
@@ -876,13 +907,23 @@ void ComputeGearBox(GearItem& it) {
         }
     }
     it.hasBox = !it.slices.empty();
+    if ((it.longWeapon || it.quiver) && it.hasBox && !it.bone) it.mountPoints=std::move(pts);
+}
+
+bool IsScabbardName(const char* nm) {
+    if (!nm || !*nm) return false;
+    const std::string low = Lower(nm);
+    return low == "scb" || low.find(":scb") != std::string::npos || low.find("_scb") != std::string::npos ||
+           low.find(" scb") != std::string::npos || low.find("scabbard") != std::string::npos ||
+           low.find("sheath") != std::string::npos;
 }
 
 bool IsBackAttachNodeName(const char* nm) {
     if (!nm || !*nm) return false;
     const std::string low = Lower(nm);
     for (const char* k : {"weaponback", "weaponbow", "quiver", "shieldback", "backpack",
-                          "weaponsword", "weapondagger", "weaponaxe", "weaponmace", "weaponhip"}) {
+                          "weaponsword", "weapondagger", "weaponaxe", "weaponmace", "weaponhip",
+                          "scb", "scabbard", "sheath"}) {
         if (low.find(k) != std::string::npos) return true;
     }
     return false;
@@ -898,6 +939,7 @@ struct ActorShell {
     bool bonesFound = false;
 
     std::uint64_t fpWant = 0, shellFp = 0, failFp = 0;
+    std::uint64_t bodyWant = 0, bodyFp = 0;
     Clock::time_point fpAt{}, nextWatch{}, nextScan{};
     std::shared_ptr<const dc::TorsoShell> shell;
     std::shared_ptr<BakeJob> job;
@@ -933,6 +975,7 @@ struct ActorShell {
     std::vector<GearItem> extraGear;
     std::uint32_t nextTag = 1;
     std::uint64_t lastGearLogHash = 0;
+    std::uint64_t lastHeldMask = 0;
 };
 
 void ActorShellDeleter::operator()(ActorShell* a) const {
@@ -944,11 +987,14 @@ void ActorShellDeleter::operator()(ActorShell* a) const {
 
 namespace {
 void RestoreGearItem(GearItem& it) {
+    if (it.isScabbard) return;
     if (it.hasSavedBase && it.node) {
         it.node->local.translate = it.baseLocalTrans;
     }
     it.hasSavedBase = false;
     it.curOffset = 0.0f;
+    it.desiredSide=it.localSide={};
+    it.startOffset=0.f;
 }
 
 void NewRoot(ActorShell& a, RE::NiAVObject* root) {
@@ -978,8 +1024,9 @@ void NewRoot(ActorShell& a, RE::NiAVObject* root) {
 
 void CollectBodyShapes(RE::NiAVObject*, int, bool, const Config&,
                        std::vector<RE::NiPointer<RE::BSTriShape>>&);
-std::uint64_t Fingerprint(RE::Actor* actor, const Config& cfg) {
+std::uint64_t Fingerprint(RE::Actor* actor, const Config& cfg, std::uint64_t& body) {
     std::uint64_t h = 14695981039346656037ull;
+    body = h;
     const auto& biped = actor->GetBiped(false);
     if (!biped) return h;
     bool outerCloak = false;
@@ -991,8 +1038,9 @@ std::uint64_t Fingerprint(RE::Actor* actor, const Config& cfg) {
         }
         if (detect::IsBackpackItem(bo.item, s, cfg)) continue;
         if (IsWeaponSlot(s)) continue;
-        h = Mix(h, reinterpret_cast<std::uintptr_t>(bo.partClone.get()));
-        h = Mix(h, reinterpret_cast<std::uintptr_t>(bo.item));
+        auto& sum = s == int(RE::BIPED_OBJECT::kBody) ? body : h;
+        sum = Mix(sum, reinterpret_cast<std::uintptr_t>(bo.partClone.get()));
+        sum = Mix(sum, reinterpret_cast<std::uintptr_t>(bo.item));
         if (!bo.partClone || s!=int(RE::BIPED_OBJECT::kBody)) continue;
         std::vector<RE::NiPointer<RE::BSTriShape>> shapes;
         CollectBodyShapes(bo.partClone.get(),0,true,cfg,shapes);
@@ -1000,7 +1048,7 @@ std::uint64_t Fingerprint(RE::Actor* actor, const Config& cfg) {
             const auto& skin=shape->GetGeometryRuntimeData().skinInstance;
             if (!skin || !skin->skinPartition) continue;
             auto* part=bridge::CollisionPartition(skin->skinPartition.get());
-            h=Mix(h,reinterpret_cast<std::uintptr_t>(part));
+            body=Mix(body,reinterpret_cast<std::uintptr_t>(part));
             if (!part->numPartitions || !part->partitions.data()) continue;
             const auto& first=part->partitions[0];
             const auto* rd=first.buffData;
@@ -1008,16 +1056,17 @@ std::uint64_t Fingerprint(RE::Actor* actor, const Config& cfg) {
             Layout lay{};
             if (!LayoutOf(rd->vertexDesc,rd,first.vertices,part->vertexCount,lay)) continue;
             const auto* bytes=reinterpret_cast<const std::uint8_t*>(rd->rawVertexData);
-            h=Mix(h,lay.count);
+            body=Mix(body,lay.count);
             for (unsigned i=0; i<24 && i<lay.count; ++i) {
                 std::uint32_t xyz[3]{};
                 const auto off=(std::size_t(i)*lay.count/std::min(lay.count,24u))*lay.stride;
                 if (SafeCopy(xyz,bytes+off,lay.posFloat ? 12 : 8))
-                    h=Mix(Mix(h,(std::uint64_t(xyz[0])<<32)|xyz[1]),xyz[2]);
+                    body=Mix(Mix(body,(std::uint64_t(xyz[0])<<32)|xyz[1]),xyz[2]);
             }
         }
     }
-    return Mix(h, outerCloak ? 1u : 0u);
+    body = Mix(body, outerCloak ? 1u : 0u);
+    return Mix(h, body);
 }
 
 void CollectBodyShapes(RE::NiAVObject* obj, int depth, bool skipCapes, const Config& cfg,
@@ -1042,11 +1091,24 @@ void CollectBodyShapes(RE::NiAVObject* obj, int depth, bool skipCapes, const Con
     }
 }
 
+bool ArmourNotSkin(RE::BSTriShape* t) {
+    auto* lp=netimmerse_cast<RE::BSLightingShaderProperty*>(t->GetGeometryRuntimeData().shaderProperty.get());
+    if (!lp || !lp->material) return false;
+    const auto feature=lp->material->GetFeature();
+    using F=RE::BSShaderMaterial::Feature;
+    if (feature==F::kFaceGen || feature==F::kFaceGenRGBTint) return false;
+    const auto name=Lower(t->name.c_str());
+    return !(name=="body" || name.starts_with("femalebody") || name.starts_with("malebody") ||
+        name.starts_with("femalehands") || name.starts_with("3ba") || name.starts_with("cbbe") ||
+        name.starts_with("himbo") || name.find("underwear")!=std::string::npos);
+}
+
 void BeginGather(ActorShell& a, RE::Actor* actor, const Config& cfg) {
     auto g = std::make_unique<ActorShell::Gather>();
     g->fp = a.fpWant;
     g->job = std::make_shared<BakeJob>();
     g->job->fingerprint=g->fp;
+    g->job->body=a.bodyWant;
     if (const Rest* r = SkeletonRest(actor); r && r->ok) {
         g->job->hasBind = true;
         for (int b = 0; b < kBones; ++b) g->job->bind[b] = r->bind[b];
@@ -1070,21 +1132,10 @@ void BeginGather(ActorShell& a, RE::Actor* actor, const Config& cfg) {
             if (detect::IsBackpackItem(bo.item, s, cfg)) continue;
             const bool isBodySlot = (s == int(RE::BIPED_OBJECT::kBody));
             CollectBodyShapes(bo.partClone.get(), 0, isBodySlot && !outerCloak, cfg, g->list);
-            if (isBodySlot && outerCloak) {
+            if (isBodySlot) {
                 std::vector<RE::NiPointer<RE::BSTriShape>> body;
-                CollectBodyShapes(bo.partClone.get(),0,false,cfg,body);
-                for (const auto& t:body) {
-                    auto* lp=netimmerse_cast<RE::BSLightingShaderProperty*>(t->GetGeometryRuntimeData().shaderProperty.get());
-                    if (!lp || !lp->material) continue;
-                    const auto feature=lp->material->GetFeature();
-                    using F=RE::BSShaderMaterial::Feature;
-                    if (feature==F::kFaceGen || feature==F::kFaceGenRGBTint) continue;
-                    const auto name=Lower(t->name.c_str());
-                    if (name=="body" || name.starts_with("femalebody") || name.starts_with("malebody") ||
-                        name.starts_with("femalehands") || name.starts_with("3ba") || name.starts_with("cbbe") ||
-                        name.starts_with("himbo") || name.find("underwear")!=std::string::npos) continue;
-                    g->maskShapes.push_back(t.get());
-                }
+                CollectBodyShapes(bo.partClone.get(),0,!outerCloak,cfg,body);
+                for (const auto& t:body) if (ArmourNotSkin(t.get())) g->maskShapes.push_back(t.get());
             }
         }
     }
@@ -1177,7 +1228,9 @@ bool GatherSlice(ActorShell& a) {
             if (!LayoutOf(rd->vertexDesc, rd, pr.vertices, wholeVerts, lay)) continue;
 
             std::uint32_t blkIdx = 0;
-            auto it = blkMap.find(rd->rawVertexData);
+
+            const void* source = rd->vertexBuffer ? static_cast<const void*>(rd->vertexBuffer) : rd->rawVertexData;
+            auto it = blkMap.find(source);
             if (it != blkMap.end()) {
                 blkIdx = it->second;
             } else {
@@ -1189,7 +1242,7 @@ bool GatherSlice(ActorShell& a) {
                 frameBytes += nBytes;
                 g.bytes += nBytes;
                 blkIdx = std::uint32_t(sc.blocks.size());
-                blkMap[rd->rawVertexData] = blkIdx;
+                blkMap[source] = blkIdx;
                 sc.blocks.push_back(std::move(blk));
             }
             ShapeCopy::Part cp;
@@ -1203,14 +1256,21 @@ bool GatherSlice(ActorShell& a) {
                 cp.tris.assign(pr.triList, pr.triList + sum);
             } else if (pr.triangles > 0 && pr.triList) {
                 cp.tris.assign(pr.triList, pr.triList + std::size_t(pr.triangles) * 3);
+                dcp::fits::dropFiller(cp.tris);
             }
             if (!cp.tris.empty()) sc.parts.push_back(std::move(cp));
         }
         if (!sc.parts.empty()) {
             if (g.joints.size()+nb<=2048) {
-                for (unsigned b=0; b<nb; ++b)
+                for (unsigned b=0; b<nb; ++b) {
                     g.joints.push_back({RE::NiPointer<RE::NiAVObject>(skin->bones[b]),sc.bones[b].s2b,
                         RE::NiPointer<RE::NiSkinInstance>(sc.bones[b].sim ? skin : nullptr),b});
+
+                    const char* own=skin->bones[b] ? skin->bones[b]->name.c_str() : nullptr;
+                    const bool skirtBone=own && std::strlen(own)==12 && _strnicmp(own,"Skirt",5)==0 &&
+                        _strnicmp(own+6,"Bone0",5)==0 && own[11]>'1';
+                    g.job->surface->physics.push_back(skirtBone || (own && _strnicmp(own,"hdtSSEPhysics_",14)==0));
+                }
             } else sc.boneBase=65536;
             g.job->shapes.push_back(std::move(sc));
         }
@@ -1219,34 +1279,43 @@ bool GatherSlice(ActorShell& a) {
 }
 
 void ScanExtraGear(const ActorShell& a, RE::NiAVObject* o, int depth, std::uint32_t& visited,
-                   std::vector<RE::NiAVObject*>& found) {
+                   std::vector<std::pair<RE::NiAVObject*, bool>>& found) {
     if (!o || depth > 24 || visited > 4000 || found.size() >= kMaxExtraGear) return;
     ++visited;
     auto* node = o->AsNode();
     if (!node) return;
-    for (const auto& sg : a.slotGear)
-        if (sg.node.get() == node) return;
+    auto ownsSheathed = [&](RE::NiAVObject* cand) {
+        for (const auto& sg : a.slotGear) {
+            if (sg.node.get() == cand && !IsHeldInHand(sg.node.get())) return true;
+        }
+        return false;
+    };
+    if (ownsSheathed(node)) return;
 
     const char* nm = node->name.c_str() ? node->name.c_str() : "";
     if (_strnicmp(nm, "IED ", 4) == 0 && HasVisibleGeometry(node)) {
-        found.push_back(node);
+        found.push_back({node, false});
         return;
     }
     const bool attach = IsBackAttachNodeName(nm);
     for (auto& ch : node->GetChildren()) {
-        auto* cn = ch ? ch->AsNode() : nullptr;
-        if (!cn) continue;
-        if (std::any_of(a.slotGear.begin(),a.slotGear.end(),
-                        [&](const GearItem& g) { return g.node.get()==cn; })) continue;
-        const char* cnm = cn->name.c_str() ? cn->name.c_str() : "";
-        if (attach && !IsBackAttachNodeName(cnm) && HasVisibleGeometry(cn)) {
-            bool already = false;
-            for (const auto& sg : a.slotGear)
-                if (sg.node.get() == cn) { already = true; break; }
-            if (!already && found.size() < kMaxExtraGear) found.push_back(cn);
-            continue;
+        if (!ch) continue;
+        RE::NiAVObject* obj = ch.get();
+        if (ownsSheathed(obj)) continue;
+        const char* cnm = obj->name.c_str() ? obj->name.c_str() : "";
+        const bool scb = IsScabbardName(cnm);
+        const bool wantLeaf = (attach && !IsBackAttachNodeName(cnm)) || scb;
+        if (wantLeaf && !IsHeldInHand(obj) && HasVisibleGeometry(obj)) {
+            bool dup = false;
+            for (const auto& f : found)
+                if (f.first == obj) { dup = true; break; }
+            if (!dup && found.size() < kMaxExtraGear) found.push_back({obj, scb || attach});
+            if (!obj->AsNode()) continue;
+            if (!scb) continue;
         }
-        ScanExtraGear(a, cn, depth + 1, visited, found);
+        if (auto* cn = obj->AsNode()) {
+            ScanExtraGear(a, cn, depth + 1, visited, found);
+        }
     }
 }
 
@@ -1295,6 +1364,10 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
                 GearItem gi;
                 gi.node.reset(ptr);
                 gi.isBackpack = isBp;
+                const auto at=[&](RE::BIPED_OBJECT slot){return biped->objects[slot].partClone.get()==ptr;};
+                gi.quiver=!isBp && at(RE::BIPED_OBJECT::kQuiver);
+                gi.longWeapon=!isBp && (at(RE::BIPED_OBJECT::kTwoHandMelee) || at(RE::BIPED_OBJECT::kBow) ||
+                                         at(RE::BIPED_OBJECT::kCrossbow));
                 gi.tag = a.nextTag++;
                 ComputeGearBox(gi);
                 nextSlots.push_back(std::move(gi));
@@ -1310,21 +1383,32 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
         if (eg.waitingReadback) ComputeGearBox(eg);
     }
 
+    std::uint64_t heldMask = 0;
+    for (std::size_t i = 0; i < a.slotGear.size() && i < 64; ++i) {
+        if (a.slotGear[i].node && IsHeldInHand(a.slotGear[i].node.get())) heldMask |= (std::uint64_t(1) << i);
+    }
+    if (heldMask != a.lastHeldMask) {
+        a.lastHeldMask = heldMask;
+        a.nextScan = Clock::time_point{};
+    }
+
     if (now >= a.nextScan) {
         a.nextScan = now + kScanEvery;
-        std::vector<RE::NiAVObject*> found;
+        std::vector<std::pair<RE::NiAVObject*, bool>> found;
         std::uint32_t visited = 0;
         ScanExtraGear(a, a.root.get(), 0, visited, found);
         std::vector<GearItem> nextExtra;
         nextExtra.reserve(found.size());
-        for (auto* n : found) {
+        for (auto [n, isScb] : found) {
             auto old = std::find_if(a.extraGear.begin(), a.extraGear.end(),
                                     [&](const GearItem& g) { return g.node.get() == n; });
             if (old != a.extraGear.end()) {
+                old->isScabbard = old->isScabbard || isScb;
                 nextExtra.push_back(std::move(*old));
             } else {
                 GearItem gi;
                 gi.node.reset(n);
+                gi.isScabbard = isScb;
                 gi.tag = a.nextTag++;
                 ComputeGearBox(gi);
                 nextExtra.push_back(std::move(gi));
@@ -1358,7 +1442,7 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
 
     const bool completed=a.job && a.job->done.load(std::memory_order_acquire);
     if (cfg.bodyShell && (completed || now>=a.nextWatch)) {
-        const auto fp=Fingerprint(actor,cfg);
+        const auto fp=Fingerprint(actor,cfg,a.bodyWant);
         if (fp!=a.fpWant) {
             a.fpWant=fp;
             a.fpAt=now;
@@ -1375,6 +1459,7 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
             a.joints=std::move(a.pending);
             a.shell = std::move(j->shell);
             a.shellFp = j->fingerprint;
+            a.bodyFp = j->body;
             a.failFp = 0;
             if (a.id==0x14 && a.surface)
                 spdlog::info("player fit: {} armour / {} skirt / {} pelt faces, shoulder tips {} / {}, hood {}, global bone palettes {}",
@@ -1485,7 +1570,9 @@ void FlapColliders(ActorShell& a, std::vector<dc::Capsule>& out) {
 }
 
 void SnapshotArmour(const ActorShell& a, dc::FrameInput& in) {
-    if (!a.surface || (a.surface->indices.empty() && a.surface->skirtIndices.empty() && a.surface->peltIndices.empty()) || a.shellFp!=a.fpWant || a.joints.empty()) return;
+    if (!a.surface || (a.surface->indices.empty() && a.surface->skirtIndices.empty() && a.surface->peltIndices.empty()) || a.joints.empty()) return;
+
+    if (a.shellFp!=a.fpWant && a.bodyFp!=a.bodyWant) return;
     in.armour=a.surface;
     in.armourMats.resize(a.joints.size());
     for (std::size_t i=0; i<a.joints.size(); ++i) {
@@ -1538,7 +1625,39 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
     std::vector<Cand> cands;
     cands.reserve(a.slotGear.size() + a.extraGear.size());
 
-    auto onBackNow = [&](const dc::V3& c, bool wasOn, bool isBackpack) {
+    auto hasBackMount = [](const RE::NiAVObject* node) {
+        const auto* p = node;
+        for (int i = 0; p && i < 4; ++i, p = p->parent) {
+            const char* s = p->name.c_str();
+            if (!s || !*s) continue;
+            const std::string low = Lower(s);
+            if (low.starts_with("weaponback") || low.starts_with("weaponbow") ||
+                low == "quiver" || low.starts_with("shieldback") ||
+                (low.find("back") != std::string::npos &&
+                 (low.find("weapon") != std::string::npos || low.find("shield") != std::string::npos))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto isHipMount = [&](const RE::NiAVObject* node) {
+        if (hasBackMount(node)) return false;
+        const auto* p = node;
+        for (int i = 0; p && i < 4; ++i, p = p->parent) {
+            const char* s = p->name.c_str();
+            if (!s || !*s) continue;
+            const std::string low = Lower(s);
+            if (low.find("weaponsword") != std::string::npos || low.find("weapondagger") != std::string::npos ||
+                low.find("weaponaxe") != std::string::npos || low.find("weaponmace") != std::string::npos ||
+                low.find("weaponhip") != std::string::npos || IsScabbardName(s)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto onBackNow = [&](const dc::V3& c, const GearItem& it) {
+        if (it.node && ((it.isScabbard && !hasBackMount(it.node.get())) || isHipMount(it.node.get()))) return false;
+        const bool wasOn=it.onBack, isBackpack=it.isBackpack;
         const dc::V3 d = c - spinePos;
         const float reach = wasOn ? kGearReach + 8.0f : kGearReach;
         if (dc::len2(d) > reach * reach) return false;
@@ -1548,6 +1667,15 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
         const float up = dc::dot(d, actorUp);
 
         if (up < -17.0f && lat > 6.5f) return false;
+
+        if (up>-17.f && lat<20.f && fwd<1.5f && fwd>=-9.f) {
+            const auto* parent=it.node->parent;
+            for (int i=0;parent && i<4;++i,parent=parent->parent) {
+                const char* s=parent->name.c_str();
+                if (s && (_strnicmp(s,"WeaponBack",10)==0 || _strnicmp(s,"WeaponBow",9)==0 ||
+                          _stricmp(s,"QUIVER")==0 || _strnicmp(s,"ShieldBack",10)==0)) return true;
+            }
+        }
         if (wasOn) return fwd < -1.0f && up > -40.0f && !(lat > 15.0f && fwd > -6.0f);
         return fwd < -4.0f && up > -34.0f && !(lat > 11.0f && fwd > -9.0f);
     };
@@ -1566,10 +1694,11 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
         return it.onBack;
     };
 
-    auto atBelt = [&](const dc::V3& c) {
+    auto atBelt = [&](const dc::V3& c, const GearItem& it) {
         const dc::V3 d = c - spinePos;
+        if (it.isScabbard || (it.node && isHipMount(it.node.get()))) return dc::len2(d) < 75.0f * 75.0f;
         const float up = dc::dot(d, actorUp);
-        return dc::len2(d) < 62.0f * 62.0f && up < -8.0f && up > -58.0f;
+        return dc::len2(d) < 70.0f * 70.0f && up < 4.0f && up > -68.0f;
     };
     auto addHip = [&](const dc::OuterGearBox& b) {
         if (hip && nHip < dc::kMaxHipGear) hip[nHip++] = b;
@@ -1580,11 +1709,15 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
         if (!node || !node->parent || node->GetAppCulled() || node->GetFlags().any(RE::NiAVObject::Flag::kHidden) ||
             (!it.isBackpack && IsHeldInHand(node))) {
             it.onBack = false;
+            it.decided = false;
+            it.newMount=true;
+            it.flipFrames = 0;
+            RestoreGearItem(it);
             return;
         }
 
         if (it.hasBox && !it.slices.empty()) {
-            const auto& w = node->world;
+            const auto& w = it.bone ? it.bone->world : node->world;
             const float s = std::isfinite(w.scale) && w.scale > 1e-3f ? w.scale : 1.0f;
             dc::V3 ax[3]{};
             for (int k = 0; k < 3; ++k) {
@@ -1597,8 +1730,9 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
             dc::V3 mid{};
             for (const auto& sl : it.slices) mid += wm.point(sl.center);
             mid *= 1.0f / float(it.slices.size());
-            const bool back = settle(it, dc::finite(mid) && onBackNow(mid, it.onBack, it.isBackpack));
-            if (!back && (it.isBackpack || !dc::finite(mid) || !atBelt(mid))) return;
+            if (it.hasSavedBase) mid-=ToM34(node->parent->world).vec(it.localSide);
+            const bool back = settle(it, dc::finite(mid) && onBackNow(mid, it));
+            if (!back && (it.isBackpack || !dc::finite(mid) || !atBelt(mid, it))) return;
             for (const auto& sl : it.slices) {
                 dc::OuterGearBox b{};
                 b.isBackpack = it.isBackpack;
@@ -1630,8 +1764,8 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
                       std::min(wb.radius * 0.15f, 3.0f),
                       std::min(wb.radius * 0.50f, 12.0f)};
             if (!dc::finite(b.c) || !dc::finite(b.half)) return;
-            if (!settle(it, onBackNow(b.c, it.onBack, it.isBackpack))) {
-                if (!it.isBackpack && atBelt(b.c)) addHip(b);
+            if (!settle(it, onBackNow(b.c, it))) {
+                if (!it.isBackpack && atBelt(b.c, it)) addHip(b);
                 return;
             }
             const float vol = b.half.x * b.half.y * b.half.z;
@@ -1640,9 +1774,21 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
     };
 
     for (auto& g : a.slotGear) addItem(g);
+    auto isDescendantOf = [](const RE::NiAVObject* child, const RE::NiAVObject* ancestor) {
+        const auto* p = child;
+        for (int i = 0; p && i < 4; ++i, p = p->parent)
+            if (p == ancestor) return true;
+        return false;
+    };
     for (auto& g : a.extraGear) {
-        if (std::none_of(a.slotGear.begin(),a.slotGear.end(),[&](const GearItem& s) {
-                return s.node.get()==g.node.get(); })) addItem(g);
+        const bool ownedBySheathed = std::any_of(a.slotGear.begin(), a.slotGear.end(), [&](const GearItem& s) {
+            if (!s.node || IsHeldInHand(s.node.get())) return false;
+            if (s.node.get() == g.node.get()) return true;
+            if (!g.isScabbard || !g.node) return false;
+            if (g.node->parent && s.node->parent == g.node->parent) return true;
+            return isDescendantOf(g.node.get(), s.node.get());
+        });
+        if (!ownedBySheathed) addItem(g);
     }
 
     std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.score > y.score; });
@@ -1667,11 +1813,39 @@ bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32
             for (const auto& g : a.slotGear)
                 sig += std::format(" ['{}' box={} sl={} bp={} back={}]", g.name, int(g.hasBox), g.slices.size(), int(g.isBackpack), int(g.onBack));
             for (const auto& g : a.extraGear)
-                sig += std::format(" [ex:'{}' box={} sl={} back={}]", g.name, int(g.hasBox), g.slices.size(), int(g.onBack));
+                sig += std::format(" [{}:'{}' box={} sl={} back={}]", g.isScabbard ? "scb" : "ex", g.name, int(g.hasBox), g.slices.size(), int(g.onBack));
             spdlog::info("player outer gear: {}", sig);
         }
     }
     return true;
+}
+
+void PlaceBackPair(ActorShell& a,dc::FrameInput& in,float maxOffset) {
+    GearItem* arrows=nullptr;
+    GearItem* weapon=nullptr;
+    for (auto& it:a.slotGear) {
+        it.desiredSide={};
+        it.startOffset=0.f;
+        if (!it.onBack || !it.node || !it.node->parent || it.bone || it.mountPoints.empty()) continue;
+        bool present=false;
+        for (unsigned k=0;k<in.outerGearCount;++k) present|=in.outerGear[k].tag==it.tag;
+        if (!present) continue;
+        if (it.quiver) arrows=&it;
+        else if(it.longWeapon) weapon=&it;
+    }
+    dc::M34 inv;
+    if (!(maxOffset>0.f) || !dc::invertAffine(in.spine2World,inv)) return;
+
+    for (auto& it:a.slotGear) {
+        if (!it.onBack || !it.node || !it.node->parent || it.bone) continue;
+        if (dc::len2(it.desiredSide)==0.f && dc::len2(it.localSide)==0.f) continue;
+        const auto change=it.desiredSide-ToM34(it.node->parent->world).vec(it.localSide);
+        if (!dc::finite(change)) continue;
+        for (unsigned k=0;k<in.outerGearCount;++k)
+            if (in.outerGear[k].tag==it.tag) in.outerGear[k].c+=change;
+    }
+    for (auto* it:{weapon,arrows}) if (it && it->newMount)
+        it->startOffset=dc::seatNewGear(in,it->tag,inv,std::max(0.f,maxOffset-it->curOffset));
 }
 
 void ApplyClearances(ActorShell& a, const dc::GearClearance* clr, std::uint32_t count, float dt, bool enable,
@@ -1680,10 +1854,9 @@ void ApplyClearances(ActorShell& a, const dc::GearClearance* clr, std::uint32_t 
         RestoreClearances(a);
         return;
     }
-    const float alpha = 1.0f - std::exp(-std::clamp(dt, 0.001f, 0.05f) * 10.0f);
     auto updateList = [&](std::vector<GearItem>& list) {
         for (auto& it : list) {
-            if (!it.node || !it.node->parent) continue;
+            if (it.isScabbard || !it.node || !it.node->parent || it.bone) continue;
 
             float residual = -1e9f;
             dc::V3 outDir{};
@@ -1693,14 +1866,20 @@ void ApplyClearances(ActorShell& a, const dc::GearClearance* clr, std::uint32_t 
                     outDir = clr[k].outwardDir;
                 }
             }
+            if (residual > -1e8f) {
+                it.curOffset+=it.startOffset;
+                if (it.hasBox) it.newMount=false;
+            }
+            it.startOffset=0.f;
             const float want = residual > -1e8f ? std::clamp(it.curOffset + residual, 0.0f, maxOffset) : 0.0f;
-            if (!it.hasSavedBase && want <= 0.02f) continue;
+            const auto side=residual>-1e8f && it.onBack ? it.desiredSide : dc::V3{};
+            if (!it.hasSavedBase && want <= 0.02f && dc::len2(side)==0.f) { it.curOffset=0.f; continue; }
             if (!it.hasSavedBase) {
                 it.baseLocalTrans = it.node->local.translate;
                 it.hasSavedBase = true;
             }
-            it.curOffset += (want - it.curOffset) * alpha;
-            if (it.curOffset < 0.01f && want <= 0.01f) {
+            it.curOffset = dc::capeGearOffset(it.curOffset, want, dt);
+            if (it.curOffset < 0.01f && want <= 0.01f && dc::len2(side)==0.f) {
                 RestoreGearItem(it);
                 continue;
             }
@@ -1709,10 +1888,11 @@ void ApplyClearances(ActorShell& a, const dc::GearClearance* clr, std::uint32_t 
             dc::M3 invP{};
             if (dc::invertLinear(parentW, invP)) {
                 const dc::V3 locDir = invP.mul(outDir);
+                it.localSide=invP.mul(side);
                 it.node->local.translate = RE::NiPoint3{
-                    it.baseLocalTrans.x + locDir.x * it.curOffset,
-                    it.baseLocalTrans.y + locDir.y * it.curOffset,
-                    it.baseLocalTrans.z + locDir.z * it.curOffset};
+                    it.baseLocalTrans.x + locDir.x * it.curOffset + it.localSide.x,
+                    it.baseLocalTrans.y + locDir.y * it.curOffset + it.localSide.y,
+                    it.baseLocalTrans.z + locDir.z * it.curOffset + it.localSide.z};
             }
         }
     };
@@ -1729,6 +1909,47 @@ const char* StateName(const ActorShell& a) {
     if (a.gather) return a.shell ? "baked (updating)" : "gathering";
     if (a.job) return a.shell ? "baked (rebaking)" : "baking";
     return a.shell ? "baked" : (a.failFp ? "fallback capsules" : "pending");
+}
+
+void PreviewShapes(RE::NiAVObject* model, bool leaveCapes, const Config& cfg, std::vector<RE::NiPointer<RE::BSTriShape>>& out) {
+    CollectBodyShapes(model, 0, leaveCapes, cfg, out);
+}
+
+std::function<void(dc::preview::Armour&)> ReadPreviewShell(const std::vector<RE::NiPointer<RE::BSTriShape>>& shapes,
+                                                           const std::vector<RE::NiPointer<RE::BSTriShape>>& worn,
+                                                           const bridge::PreviewBody& body, const dc::M34* bind, dc::preview::Armour& out) {
+    ActorShell a;
+    a.gather = std::make_unique<ActorShell::Gather>();
+    auto& g = *a.gather;
+    auto job = g.job = std::make_shared<BakeJob>();
+    job->hasBind = true;
+    for (int b = 0; b < kBones; ++b) job->bind[b] = bind[b];
+    g.list = shapes;
+    for (const auto& s : worn) if (ArmourNotSkin(s.get())) g.maskShapes.push_back(s.get());
+    while (!GatherSlice(a)) {}
+
+    out.mats.resize(g.joints.size());
+    for (const auto& sc : job->shapes) {
+        if (sc.boneBase >= g.joints.size()) continue;
+        dc::M34 whole{};
+        bool known = false;
+        for (std::size_t b = 0; b < sc.bones.size(); ++b) {
+            const auto& j = g.joints[sc.boneBase + b];
+            dc::M34 at{};
+            auto& mat = out.mats[sc.boneBase + b];
+            if (j.bone && body.bind(j.bone->name.c_str(), at)) {
+                mat = at.mul(j.s2b);
+                if (!known || sc.bones[b].torso >= 0) { whole = mat; known = true; }
+            } else mat.m[0][0] = std::numeric_limits<float>::quiet_NaN();
+        }
+        for (std::size_t b = 0; b < sc.bones.size(); ++b)
+            if (auto& mat = out.mats[sc.boneBase + b]; !std::isfinite(mat.m[0][0])) mat = whole;
+    }
+    return [job](dc::preview::Armour& to) {
+        RunBake(*job);
+        to.shell = job->shell;
+        to.surface = job->surface;
+    };
 }
 
 }

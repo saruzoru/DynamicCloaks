@@ -25,7 +25,12 @@ inline V3 cross(const V3& a, const V3& b) {
 }
 inline float len2(const V3& v) { return dot(v, v); }
 inline float len(const V3& v) { return std::sqrt(dot(v, v)); }
-inline bool finite(const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+inline bool finite(const V3& v) {
+    constexpr float most = 3.402823466e+38f;
+    return std::fabs(v.x) <= most && std::fabs(v.y) <= most && std::fabs(v.z) <= most;
+}
+inline float max3(float a, float b, float c) { return std::max(a, std::max(b, c)); }
 inline V3 unitOr(const V3& v, const V3& fallback) {
     const float l2 = dot(v, v);
     return (l2 > 1e-12f && l2 < 1e30f) ? v * (1.0f / std::sqrt(l2)) : fallback;

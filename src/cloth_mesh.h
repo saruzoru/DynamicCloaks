@@ -22,6 +22,8 @@ struct ShapeMeshInput {
     std::vector<float> anchorWeight;
     std::vector<std::uint32_t> indices;
     std::vector<std::uint32_t> hideVertex;
+
+    std::vector<float> hood, cowl;
     bool twoSided = false;
 };
 
@@ -45,6 +47,7 @@ struct RenderBinding {
     V3 restNormal{0, -1, 0};
     V3 restTangent{1, 0, 0};
     float bitangentSign = 1.0f;
+    std::int32_t rigid = -1;
 
     float tanFlip = 1.0f;
 };
@@ -110,10 +113,27 @@ struct ClothMesh {
 
     std::vector<LiningBind> panelBinds;
     std::vector<LayerPair> layerPairs;
+
+    struct RigidTrim { V3 offset, normal, tangent; };
+    std::vector<RigidTrim> rigids;
+
+    enum : std::uint8_t { kCloth=0, kHoodUp=1, kHoodDown=2 };
+    std::vector<std::uint8_t> part;
+    std::vector<float> hold;
+    std::vector<std::uint8_t> drawPart;
+    std::vector<float> drawHold;
+    std::vector<float> drawNear;
+
+    struct Ride { std::uint32_t vertex, first, count; };
+    std::vector<Ride> rides;
+    std::vector<std::pair<std::uint32_t,float>> rideOn;
+    std::vector<std::uint32_t> rideFrom;
+    bool isCloth(std::size_t i) const { return part.empty() || part[i]==kCloth; }
     std::vector<std::pair<std::uint32_t,std::uint32_t>> layerSeams;
 
     float zMin = 0.0f, zMax = 0.0f;
     float height = 0.0f;
+    bool hasNeckHole = false;
     bool ok = false;
 
     bool build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& info);
@@ -127,5 +147,7 @@ struct ClothMesh {
                           std::vector<V3>& outNorm,
                           std::vector<V3>& outTan) const;
 };
+
+bool detectNeckHole(const std::vector<V3>& pos, const std::vector<float>& hood, const std::vector<float>& cowl);
 
 }

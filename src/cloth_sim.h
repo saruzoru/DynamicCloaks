@@ -18,8 +18,10 @@ inline float shoulderReferenceZ(const ClothMesh& mesh) {
 }
 
 inline constexpr float kClampDefault = 22.5f, kClampMin = 0.0f, kClampMax = 24.0f;
+
+inline constexpr float kClampLow = -40.0f, kClampHigh = 34.0f;
 inline float clampHeight(float height) {
-    return std::isfinite(height) ? std::clamp(height, kClampMin, kClampMax) : kClampDefault;
+    return std::isfinite(height) ? std::clamp(height, kClampLow, kClampHigh) : kClampDefault;
 }
 
 inline float shoulderMotion(float restZ) {
@@ -72,6 +74,8 @@ struct SimParams {
     float fadeEnd = 2200.0f;
 
     float furWeight = 0.5f;
+
+    bool operator==(const SimParams&) const = default;
 };
 
 inline SimParams HeavierParams(const SimParams& p) {
@@ -88,6 +92,7 @@ inline SimParams HeavierParams(const SimParams& p) {
 struct ArmourSurface;
 struct FrameInput {
     bool manualFit = false;
+    bool cutOnly = false;
     unsigned tuckSides = 0;
     std::shared_ptr<const ArmourSurface> armour;
     std::vector<M34> armourMats;
@@ -205,6 +210,7 @@ private:
     int histCount_ = 0;
     V3 velSmooth_{};
     V3 angSmooth_{};
+    V3 prevAngVel_{};
     bool lagged_ = true;
     V3 bobPrev_{};
     V3 bobVel_{};
@@ -215,12 +221,13 @@ private:
     float accum_ = 0.0f;
 
     std::vector<V3> pos_;
+    std::vector<V3> prevStepPos_;
     std::vector<V3> oldPos_;
     std::vector<V3> vel_;
     std::vector<V3> worldPos_;
     std::vector<V3> aeroAcc_;
     std::vector<V3> norm_;
-    float clampHeight_ = kClampMin - 1.0f;
+    float clampHeight_ = kClampLow - 1.0f;
     std::vector<float> shoulderMotion_, steadyMass_;
     std::vector<V3> pinPrev_;
     std::vector<V3> pinCur_;

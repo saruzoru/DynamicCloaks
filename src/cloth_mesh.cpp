@@ -12,7 +12,7 @@
 
 namespace dc {
 namespace {
-void buildField(ClothMesh& mesh,const std::vector<V3>& rest) {
+void buildField(ClothMesh& mesh,const std::vector<V3>& rest,const std::vector<std::uint8_t>& skip) {
     std::unordered_map<std::uint64_t,unsigned> grid;
     std::vector<float> mass;
     mesh.field.resize(rest.size());
@@ -30,6 +30,7 @@ void buildField(ClothMesh& mesh,const std::vector<V3>& rest) {
             if (fresh) mass.push_back(0.f);
             v.node[k]=it->second;
             v.weight[k]=(k&1?a:1-a)*(k&2?b:1-b)*(k&4?c:1-c);
+            if (!skip.empty() && skip[i]) v.weight[k]=0;
             mass[it->second]+=v.weight[k];
         }
     }
@@ -125,7 +126,7 @@ struct TriGrid {
     const std::vector<std::uint32_t>* tris = nullptr;
     int cellLo[3] = {0, 0, 0}, cellHi[3] = {-1, -1, -1};
 
-    void build(const std::vector<V3>& p, const std::vector<std::uint32_t>& t, float cellSize) {
+    void build(const std::vector<V3>& p, const std::vector<std::uint32_t>& t, float cellSize, const std::vector<std::uint8_t>* leaveOut = nullptr) {
         pos = &p;
         tris = &t;
         cell = std::max(cellSize, 0.5f);
@@ -136,6 +137,7 @@ struct TriGrid {
         const float inv = 1.0f / cell;
         const std::uint32_t nt = std::uint32_t(t.size() / 3);
         for (std::uint32_t ti = 0; ti < nt; ++ti) {
+            if (leaveOut && ((*leaveOut)[t[ti * 3]] || (*leaveOut)[t[ti * 3 + 1]] || (*leaveOut)[t[ti * 3 + 2]])) continue;
             const V3& a = p[t[ti * 3]];
             const V3& b = p[t[ti * 3 + 1]];
             const V3& c = p[t[ti * 3 + 2]];
@@ -338,6 +340,160 @@ void bindPanels(ClothMesh& mesh,const ShapeMeshInput& primary,const std::vector<
     std::stable_partition(mesh.panelBinds.begin(),mesh.panelBinds.end(),[](const auto& l) { return l.h<0; });
 }
 
+inline void trimFrame(const V3& e1, const V3& e2, const V3& n, V3 f[3]) {
+    f[2] = n;
+    const V3 t = e1 - n * dot(e1, n);
+    f[0] = unitOr(t, unitOr(cross(e2, n), V3{1, 0, 0}));
+    f[1] = cross(f[2], f[0]);
+}
+
+struct Islands {
+    std::vector<std::uint32_t> up;
+    explicit Islands(std::size_t n) : up(n) { for (std::uint32_t i=0;i<std::uint32_t(n);++i) up[i]=i; }
+    std::uint32_t root(std::uint32_t i) { while (up[i]!=i) i=up[i]=up[up[i]]; return i; }
+    void join(const std::vector<std::uint32_t>& tris) {
+        for (std::size_t t=0;t+2<tris.size();t+=3) {
+            up[root(tris[t+1])]=root(tris[t]);
+            up[root(tris[t+2])]=root(tris[t]);
+        }
+    }
+};
+
+void markHood(const ShapeMeshInput& in,const std::vector<std::uint32_t>& weld,const std::vector<V3>& pos,
+              const std::vector<std::uint32_t>& tris,std::vector<std::uint8_t>& part,bool& loose) {
+    part.clear();
+    const std::size_t n=pos.size(),nv=in.pos.size();
+    const bool up=in.hood.size()==nv,down=in.cowl.size()==nv;
+    if (!up && !down) return;
+    std::vector<float> hood(n,0.f),cowl(n,0.f);
+    for (std::size_t i=0;i<nv;++i) {
+        if (up) hood[weld[i]]=std::max(hood[weld[i]],in.hood[i]);
+        if (down) cowl[weld[i]]=std::max(cowl[weld[i]],in.cowl[i]);
+    }
+
+    const std::uint32_t nt=std::uint32_t(tris.size()/3);
+    Islands isl(nt);
+    std::unordered_map<std::uint64_t,std::uint32_t> edges;
+    edges.reserve(tris.size());
+    for (std::uint32_t t=0;t<nt;++t) for (int k=0;k<3;++k) {
+        const std::uint64_t a=tris[3*t+k],b=tris[3*t+(k+1)%3];
+        const auto [it,fresh]=edges.emplace(a<b ? a<<32|b : b<<32|a,t);
+        if (!fresh) isl.up[isl.root(t)]=isl.root(it->second);
+    }
+    struct Sum { unsigned n=0; float hood=0,cowl=0,lo=1e9f,hi=-1e9f; };
+    std::vector<Sum> sum(nt);
+    float lo=1e9f,hi=-1e9f;
+    for (std::uint32_t t=0;t<nt;++t) for (int k=0;k<3;++k) {
+        const auto i=tris[3*t+k];
+        auto& s=sum[isl.root(t)];
+        ++s.n; s.hood+=hood[i]; s.cowl+=cowl[i];
+        s.lo=std::min(s.lo,pos[i].z); s.hi=std::max(s.hi,pos[i].z);
+        lo=std::min(lo,pos[i].z); hi=std::max(hi,pos[i].z);
+    }
+    part.assign(n,ClothMesh::kCloth);
+    unsigned marked=0;
+    loose=false;
+    for (std::uint32_t t=0;t<nt;++t) {
+        const auto& s=sum[isl.root(t)];
+        const bool small=s.hi-s.lo<.45f*(hi-lo);
+        const bool worn=up && small && s.hood>.2f*float(s.n),lying=down && small && s.cowl>.15f*float(s.n);
+        for (int k=0;k<3;++k) {
+            auto& p=part[tris[3*t+k]];
+            if (worn || hood[tris[3*t+k]]>.02f) p=ClothMesh::kHoodUp;
+            else if (lying && p==ClothMesh::kCloth) p=ClothMesh::kHoodDown;
+        }
+        if (worn) loose=true;
+    }
+    for (const auto p:part) marked+=p!=ClothMesh::kCloth;
+    if (marked<12 || marked+12>n) part.clear();
+}
+
+void bindTrim(ClothMesh& mesh,const ShapeMeshInput& sh,ShapeBindings& sb) {
+    constexpr float kLargest=24.f,kSmall=8.f,kBeyond=1.f;
+    const std::size_t n=sh.pos.size();
+    Islands isl(n);
+    std::unordered_map<CellKey,std::uint32_t,CellKeyHash> weld;
+    for (std::uint32_t i=0;i<n;++i) {
+        const auto q=sh.pos[i]*100.f;
+        const auto [it,fresh]=weld.emplace(CellKey{int(std::lround(q.x)),int(std::lround(q.y)),int(std::lround(q.z))},i);
+        if (!fresh) isl.up[isl.root(i)]=isl.root(it->second);
+    }
+    isl.join(sh.indices);
+    struct Piece { V3 lo{1e9f,1e9f,1e9f},hi{-1e9f,-1e9f,-1e9f}; float beyond=0,best=1e9f; std::uint32_t seed=0; bool free=false; };
+    std::unordered_map<std::uint32_t,Piece> pieces;
+    auto place=[&](const RenderBinding& b,V3& nrm) {
+        const auto* t=&mesh.tris[3*std::size_t(b.tri)];
+        nrm=unitOr(mesh.restNormal[t[0]]*b.w0+mesh.restNormal[t[1]]*b.w1+mesh.restNormal[t[2]]*b.w2,V3{0,-1,0});
+        return mesh.restPos[t[0]]*b.w0+mesh.restPos[t[1]]*b.w1+mesh.restPos[t[2]]*b.w2;
+    };
+    for (std::uint32_t i=0;i<n;++i) {
+        const auto& b=sb.verts[i];
+        if (b.tri==RenderBinding::kDirect) return;
+        auto& p=pieces[isl.root(i)];
+        V3 nrm;
+        const V3 at=place(b,nrm);
+        p.lo=vmin(p.lo,sh.pos[i]); p.hi=vmax(p.hi,sh.pos[i]);
+        p.beyond=std::max(p.beyond,len(sh.pos[i]-(at+nrm*b.normalOff)));
+        const float d=len2(sh.pos[i]-at);
+        if (d<p.best) { p.best=d; p.seed=i; }
+        p.free|=b.freeWeight>0;
+    }
+    for (std::uint32_t i=0;i<n;++i) {
+        const auto& p=pieces[isl.root(i)];
+        const float size=len(p.hi-p.lo);
+        if (p.free ? size>kLargest || p.beyond<kBeyond : size>kSmall) continue;
+        const RenderBinding seed=sb.verts[p.seed];
+        V3 nrm,f[3];
+        const V3 at=place(seed,nrm);
+        const auto* t=&mesh.tris[3*std::size_t(seed.tri)];
+        trimFrame(mesh.restPos[t[1]]-mesh.restPos[t[0]],mesh.restPos[t[2]]-mesh.restPos[t[0]],nrm,f);
+        auto local=[&](const V3& v) { return V3{dot(v,f[0]),dot(v,f[1]),dot(v,f[2])}; };
+        auto& b=sb.verts[i];
+        if (i!=p.seed) {
+            b.tri=seed.tri; b.w0=seed.w0; b.w1=seed.w1; b.w2=seed.w2; b.normalOff=0;
+            if ((b.freeWeight>0)!=(seed.freeWeight>0)) {
+                if (seed.freeWeight>0) { ++sb.freeCount; --sb.pinnedCount; }
+                else { --sb.freeCount; ++sb.pinnedCount; }
+            }
+            b.freeWeight=seed.freeWeight;
+        }
+        b.rigid=std::int32_t(mesh.rigids.size());
+        mesh.rigids.push_back({local(sh.pos[i]-at),local(b.restNormal),local(b.restTangent)});
+    }
+}
+
+void bindRide(ClothMesh& mesh,const std::vector<V3>& pos) {
+    constexpr float kReach=9.f,kWide=4.5f;
+    const std::size_t n=pos.size();
+    std::vector<std::uint8_t> used(n,0);
+    std::vector<std::uint32_t> cape;
+    std::vector<std::uint8_t> seen(mesh.restPos.size(),0);
+    for (std::uint32_t i=0;i<n;++i) {
+        const auto& b=mesh.shapes[0].verts[i];
+        if (mesh.drawPart[i] || b.tri!=RenderBinding::kDirect || seen[b.p0]) continue;
+        seen[b.p0]=1;
+        cape.push_back(i);
+    }
+    for (std::uint32_t i=0;i<n;++i) {
+        if (mesh.drawPart[i]!=ClothMesh::kHoodDown) continue;
+        const auto first=std::uint32_t(mesh.rideOn.size());
+        float sum=0;
+        for (const auto j:cape) {
+            const float d2=len2(pos[j]-pos[i]);
+            if (d2>=kReach*kReach) continue;
+            const float w=std::exp(-d2/(2.f*kWide*kWide))-std::exp(-kReach*kReach/(2.f*kWide*kWide));
+            mesh.rideOn.push_back({j,w});
+            sum+=w;
+        }
+        for (std::size_t k=first;k<mesh.rideOn.size();++k) {
+            mesh.rideOn[k].second/=std::max(sum,1e-6f);
+            const auto j=mesh.rideOn[k].first;
+            if (!used[j]) { used[j]=1; mesh.rideFrom.push_back(j); }
+        }
+        mesh.rides.push_back({i,first,std::uint32_t(mesh.rideOn.size())-first});
+    }
+}
+
 }
 
 bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& info) {
@@ -364,6 +520,15 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     panelBinds.clear();
     layerPairs.clear();
     layerSeams.clear();
+    rigids.clear();
+    part.clear();
+    hold.clear();
+    drawPart.clear();
+    drawHold.clear();
+    drawNear.clear();
+    rides.clear();
+    rideOn.clear();
+    rideFrom.clear();
 
     if (inputs.empty() || inputs[0].pos.empty() || inputs[0].indices.size() < 3) {
         info.err = "primary cloak shape is empty";
@@ -439,6 +604,11 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
 
     std::vector<V3> wNorm;
     computeSmoothNormals(wPos, wTris, wNorm);
+    std::vector<std::uint8_t> wPart;
+    bool looseHood = false;
+    markHood(primary, primToWeld, wPos, wTris, wPart, looseHood);
+    auto isPart = [&](std::uint32_t i) { return !wPart.empty() && wPart[i] != kCloth; };
+    const std::size_t nCloth = wPart.empty() ? wPos.size() : std::size_t(std::count(wPart.begin(), wPart.end(), std::uint8_t(kCloth)));
 
     std::uint32_t inwardTris = 0, outwardTris = 0;
     const std::size_t nWTris = wTris.size() / 3;
@@ -457,6 +627,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     std::uint32_t oppositePaired = 0;
     std::vector<std::uint8_t> vertPaired(wPos.size(), 0);
     for (std::uint32_t i = 0; i < wPos.size(); ++i) {
+        if (isPart(i)) continue;
         const V3& p = wPos[i];
         const V3& n = wNorm[i];
         const int cx = int(std::floor(p.x * invSlab));
@@ -469,7 +640,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
                     auto it = slabGrid.find({cx + dx, cy + dy, cz + dz});
                     if (it == slabGrid.end()) continue;
                     for (std::uint32_t j : it->second) {
-                        if (j == i) continue;
+                        if (j == i || isPart(j)) continue;
                         if (len2(wPos[j] - p) <= kSlabThick * kSlabThick && dot(wNorm[j], n) < -0.45f) {
                             paired = true;
                             break;
@@ -482,7 +653,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         }
     }
 
-    const bool isDoubleSided = oppositePaired >= wPos.size() / 3;
+    const bool isDoubleSided = oppositePaired >= nCloth / 3;
     std::vector<std::uint32_t> weldToProxy(wPos.size(), 0xFFFFFFFFu);
 
     if (isDoubleSided) {
@@ -511,7 +682,9 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
 
     if (isDoubleSided && outwardTris >= nWTris / 4 && inwardTris >= std::max<std::size_t>(24, nWTris / 12)) {
         info.doubleSidedCollapsed = true;
-        buildField(*this,primary.pos);
+        std::vector<std::uint8_t> skip;
+        if (!wPart.empty()) for (const auto w : primToWeld) skip.push_back(wPart[w]);
+        buildField(*this,primary.pos,skip);
         for (std::size_t ti = 0; ti < nWTris; ++ti) {
             if (!triIsOuter[ti]) continue;
             for (int k = 0; k < 3; ++k) {
@@ -530,13 +703,20 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     }
 
     const std::size_t nProxy = restPos.size();
-    constexpr std::size_t kMaxProxyVerts = 3200;
+
+    constexpr std::size_t kMaxProxyVerts = 24000, kMaxWithHood = 32000;
     if (nProxy < 6 || tris.size() < 6) {
         info.err = "proxy mesh too small";
         return false;
     }
-    if (nProxy > kMaxProxyVerts) {
-        info.err = "proxy mesh too dense (" + std::to_string(nProxy) + " > 3200 verts)";
+    if (!wPart.empty()) {
+        part.assign(nProxy, kCloth);
+        for (std::size_t wv = 0; wv < wPos.size(); ++wv)
+            if (weldToProxy[wv] != 0xFFFFFFFFu) part[weldToProxy[wv]] = wPart[wv];
+    }
+    const std::size_t nSheet = part.empty() ? nProxy : std::size_t(std::count(part.begin(), part.end(), std::uint8_t(kCloth)));
+    if (nSheet > kMaxProxyVerts || nProxy > kMaxWithHood) {
+        info.err = "proxy mesh too dense (" + std::to_string(nSheet) + " > " + std::to_string(kMaxProxyVerts) + " verts)";
         return false;
     }
 
@@ -575,7 +755,9 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
 
     zMin = 1e30f;
     zMax = -1e30f;
-    for (const auto& p : restPos) {
+    for (std::size_t i = 0; i < nProxy; ++i) {
+        if (!isCloth(i)) continue;
+        const V3& p = restPos[i];
         zMin = std::min(zMin, p.z);
         zMax = std::max(zMax, p.z);
     }
@@ -594,7 +776,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         const float hFree = smoothstep(0.08f, 0.24f, drop);
         const float boneFree = 1.0f - smoothstep(0.20f, 0.80f, proxyAnchor[i]);
         float fw = hFree * boneFree;
-        if (fw < 0.02f) fw = 0.0f;
+        if (fw < 0.02f || !isCloth(i)) fw = 0.0f;
         else if (fw > 0.98f) fw = 1.0f;
         freeWeight[i] = fw;
         if (fw == 0.0f) ++pinnedCount;
@@ -608,6 +790,72 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
                 ++pinnedCount;
             }
         }
+    }
+
+    {
+        std::vector<float> nbrSum(nProxy, 0.0f);
+        std::vector<std::uint32_t> nbrCnt(nProxy, 0);
+        for (std::size_t t = 0; t + 2 < tris.size(); t += 3) {
+            const std::uint32_t tri[3] = {tris[t], tris[t + 1], tris[t + 2]};
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t a = tri[k], b = tri[(k + 1) % 3];
+                if (!isCloth(a) || !isCloth(b)) continue;
+                nbrSum[a] += freeWeight[b];
+                nbrCnt[a] += 1;
+                nbrSum[b] += freeWeight[a];
+                nbrCnt[b] += 1;
+            }
+        }
+        for (std::size_t i = 0; i < nProxy; ++i) {
+            if (!isCloth(i) || nbrCnt[i] == 0) continue;
+            const float fw = freeWeight[i];
+            if (!(fw > 0.0f && fw < 1.0f)) continue;
+            const float avg = nbrSum[i] / float(nbrCnt[i]);
+            float next = fw + (avg - fw) * 0.35f;
+            if (next < 0.02f) next = 0.0f;
+            else if (next > 0.98f) next = 1.0f;
+            freeWeight[i] = next;
+        }
+        pinnedCount = 0;
+        for (std::size_t i = 0; i < nProxy; ++i) {
+            if (freeWeight[i] == 0.0f) ++pinnedCount;
+        }
+    }
+    hasNeckHole = detectNeckHole(restPos, {}, {});
+    if (!hasNeckHole && !part.empty()) {
+        std::vector<float> hoodF(nProxy, 0.0f), cowlF(nProxy, 0.0f);
+        for (std::size_t i = 0; i < nProxy; ++i) {
+            if (part[i] == kHoodUp) hoodF[i] = 1.0f;
+            else if (part[i] == kHoodDown) cowlF[i] = 1.0f;
+        }
+        hasNeckHole = detectNeckHole(restPos, hoodF, cowlF);
+    }
+
+    std::vector<float> wHold, wNear;
+    if (std::find(wPart.begin(), wPart.end(), std::uint8_t(kHoodUp)) != wPart.end()) {
+        constexpr float kHoldFrom = 1.5f, kHoldTo = 7.0f, kNearFrom = 4.0f, kNearTo = 16.0f;
+        std::unordered_map<CellKey, std::vector<std::uint32_t>, CellKeyHash> near;
+        auto cell = [](float x) { return int(std::floor(x / kNearTo)); };
+        for (std::uint32_t i = 0; i < wPos.size(); ++i)
+            if (wPart[i] == kHoodUp) near[{cell(wPos[i].x), cell(wPos[i].y), cell(wPos[i].z)}].push_back(i);
+        wHold.assign(wPos.size(), 0.0f);
+        wNear.assign(wPos.size(), 0.0f);
+        for (std::uint32_t i = 0; i < wPos.size(); ++i) {
+            if (wPart[i] == kHoodUp) { wHold[i] = wNear[i] = 1.0f; continue; }
+            const V3& p = wPos[i];
+            float d2 = kNearTo * kNearTo;
+            for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+                const auto it = near.find({cell(p.x) + dx, cell(p.y) + dy, cell(p.z) + dz});
+                if (it == near.end()) continue;
+                for (auto j : it->second) d2 = std::min(d2, len2(wPos[j] - p));
+            }
+            wNear[i] = 1.0f - smoothstep(kNearFrom, kNearTo, std::sqrt(d2));
+            wHold[i] = 1.0f - smoothstep(kHoldFrom, kHoldTo, std::sqrt(d2));
+            if (looseHood) wHold[i] *= smoothstep(0.0f, 4.0f, -p.y) * (1.0f - smoothstep(6.0f, 13.0f, std::fabs(p.x)));
+        }
+        hold.assign(nProxy, 0.0f);
+        for (std::size_t wv = 0; wv < wPos.size(); ++wv)
+            if (weldToProxy[wv] != 0xFFFFFFFFu) hold[weldToProxy[wv]] = wHold[wv];
     }
 
     struct Adj {
@@ -718,7 +966,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     dihedralBends.reserve(edgeMap.size());
 
     for (const auto& [k, adj] : edgeMap) {
-        if (freeWeight[adj.a]==0 || freeWeight[adj.b]==0)
+        if ((freeWeight[adj.a]==0 || freeWeight[adj.b]==0) && isCloth(adj.a) && isCloth(adj.b))
             collarEdges.push_back({adj.a,adj.b,len(restPos[adj.b]-restPos[adj.a])});
         if (freeWeight[adj.a] > 0.0f || freeWeight[adj.b] > 0.0f) {
             const float L = len(restPos[adj.b] - restPos[adj.a]);
@@ -763,6 +1011,8 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
 
     TriGrid grid;
     grid.build(restPos, tris, 4.0f);
+    TriGrid sheetGrid;
+    if (!part.empty()) sheetGrid.build(restPos, tris, 4.0f, &part);
 
     shapes.resize(inputs.size());
     for (std::size_t si = 0; si < inputs.size(); ++si) {
@@ -802,7 +1052,8 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
                 std::uint32_t bTri = 0;
                 float bw0 = 1, bw1 = 0, bw2 = 0;
                 V3 bPt{};
-                if (grid.findNearest(sh.pos[vi], bTri, bw0, bw1, bw2, bPt)) {
+                const bool onHood = si == 0 && isPart(primToWeld[vi]);
+                if ((si || onHood || part.empty() ? grid : sheetGrid).findNearest(sh.pos[vi], bTri, bw0, bw1, bw2, bPt)) {
                     const std::uint32_t i0 = tris[bTri * 3];
                     const std::uint32_t i1 = tris[bTri * 3 + 1];
                     const std::uint32_t i2 = tris[bTri * 3 + 2];
@@ -813,7 +1064,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
                     rb.w2 = bw2;
                     rb.normalOff = std::clamp(dot(sh.pos[vi] - bPt, pn), -4.0f, 4.0f);
                     rb.freeWeight = freeWeight[i0] * bw0 + freeWeight[i1] * bw1 + freeWeight[i2] * bw2;
-                    if (rb.freeWeight < 0.02f) rb.freeWeight = 0.0f;
+                    if (rb.freeWeight < 0.02f || onHood) rb.freeWeight = 0.0f;
                 } else {
                     rb.tri = RenderBinding::kDirect;
                     rb.p0 = 0;
@@ -823,6 +1074,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
             if (rb.freeWeight > 0.0f) ++sb.freeCount;
             else ++sb.pinnedCount;
         }
+        if (si && sh.hideVertex.empty()) bindTrim(*this, sh, sb);
     }
 
     contactIndices.clear();
@@ -831,6 +1083,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     for (std::size_t i=0; i+2<primary.indices.size(); i+=3) {
         const auto* t=primary.indices.data()+i;
         if (t[0]>=binds.size() || t[1]>=binds.size() || t[2]>=binds.size()) continue;
+        if (!wPart.empty() && (isPart(primToWeld[t[0]]) || isPart(primToWeld[t[1]]) || isPart(primToWeld[t[2]]))) continue;
         if (binds[t[0]].freeWeight>0 && binds[t[1]].freeWeight>0 && binds[t[2]].freeWeight>0)
             contactIndices.insert(contactIndices.end(),t,t+3);
         else collarIndices.insert(collarIndices.end(),t,t+3);
@@ -849,6 +1102,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
             if (t[0]>=nPrimary || t[1]>=nPrimary || t[2]>=nPrimary) continue;
             const V3 a=primary.pos[t[0]], b=primary.pos[t[1]], c=primary.pos[t[2]];
             if (std::max({a.z,b.z,c.z}) < zMax-.42f*height || (a.y+b.y+c.y)>-6.f) continue;
+            if (!wPart.empty() && (isPart(primToWeld[t[0]]) || isPart(primToWeld[t[1]]) || isPart(primToWeld[t[2]]))) continue;
             const V3 n=unitOr(cross(b-a,c-a),{});
             if (std::abs(n.y)<.45f || len2(a-b)>900 || len2(b-c)>900 || len2(c-a)>900) continue;
             const unsigned layer=n.y>0 ? 1 : 0;
@@ -898,6 +1152,18 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     }
     if (isDoubleSided && primary.twoSided) bindLining(*this,primary);
     bindPanels(*this,primary,primToWeld);
+    if (!part.empty()) {
+        auto onHood=[&](const LiningBind& l) { return isPart(primToWeld[l.vertex]) || isPart(primToWeld[l.a]) || isPart(primToWeld[l.b]) || isPart(primToWeld[l.c]); };
+        std::erase_if(liningBinds,onHood);
+        std::erase_if(panelBinds,onHood);
+        drawPart.resize(nPrimary);
+        for (std::size_t i=0;i<nPrimary;++i) drawPart[i]=wPart[primToWeld[i]];
+        if (!wHold.empty()) for (const auto w:primToWeld) {
+            drawHold.push_back(wHold[w]);
+            drawNear.push_back(wNear[w]);
+        }
+        bindRide(*this,primary.pos);
+    }
     info.proxyVerts = std::uint32_t(nProxy);
     info.proxyTris = std::uint32_t(nPT);
     info.pinnedProxy = pinnedCount;
@@ -947,6 +1213,15 @@ void ClothMesh::reconstructShape(std::size_t shapeIdx,
             const float sign = dot(rb.restNormal, nRest) < 0.0f ? -1.0f : 1.0f;
             outPos[i] = p + nProxy * rb.normalOff;
             outNorm[i] = nProxy * sign;
+            if (rb.rigid >= 0) {
+                const auto& r = rigids[std::size_t(rb.rigid)];
+                V3 f[3];
+                trimFrame(proxyPos[i1] - proxyPos[i0], proxyPos[i2] - proxyPos[i0], nProxy, f);
+                outPos[i] = p + f[0] * r.offset.x + f[1] * r.offset.y + f[2] * r.offset.z;
+                outNorm[i] = f[0] * r.normal.x + f[1] * r.normal.y + f[2] * r.normal.z;
+                outTan[i] = f[0] * r.tangent.x + f[1] * r.tangent.y + f[2] * r.tangent.z;
+                continue;
+            }
         }
 
         V3 t = rb.restTangent - outNorm[i] * dot(rb.restTangent, outNorm[i]);
@@ -979,6 +1254,48 @@ void ClothMesh::reconstructShape(std::size_t shapeIdx,
         }
     }
     for (auto [i,rep]:layerSeams) outPos[i]=outPos[rep];
+}
+
+bool detectNeckHole(const std::vector<V3>& pos, const std::vector<float>& hood, const std::vector<float>& cowl) {
+    if (pos.size() < 6) return false;
+    float zMin = 1e30f, zMax = -1e30f;
+    std::size_t clothCount = 0;
+    for (std::size_t i = 0; i < pos.size(); ++i) {
+        if ((i < hood.size() && hood[i] > 0.5f) || (i < cowl.size() && cowl[i] > 0.5f)) continue;
+        zMin = std::min(zMin, pos[i].z);
+        zMax = std::max(zMax, pos[i].z);
+        ++clothCount;
+    }
+    if (clothCount < 6 || !(zMax > zMin + 4.0f)) return false;
+    const float height = zMax - zMin;
+    const float bandLo = std::max(4.0f, zMax - 0.35f * height);
+    const float bandHi = std::min(34.0f, zMax + 1.0f);
+    const bool useBand = bandLo < bandHi;
+
+    bool hasBack = false, hasFront = false;
+    std::uint32_t bins = 0;
+    int binCount = 0;
+    constexpr float kTwoPi = 6.283185307f;
+    constexpr int kBins = 12;
+    for (std::size_t i = 0; i < pos.size(); ++i) {
+        if ((i < hood.size() && hood[i] > 0.5f) || (i < cowl.size() && cowl[i] > 0.5f)) continue;
+        const V3& p = pos[i];
+        const bool inBand = useBand ? (p.z >= bandLo && p.z <= bandHi) : (p.z >= zMax - 0.35f * height);
+        if (!inBand) continue;
+        if (p.y < -1.0f) hasBack = true;
+        if (p.y > 1.0f) hasFront = true;
+        const float dx = p.x, dy = p.y - 2.0f;
+        if (dx * dx + dy * dy < 1.0f) continue;
+        float ang = std::atan2(dy, dx);
+        if (ang < 0.0f) ang += kTwoPi;
+        const int b = std::clamp(int(ang / kTwoPi * float(kBins)), 0, kBins - 1);
+        const std::uint32_t bit = 1u << b;
+        if ((bins & bit) == 0u) {
+            bins |= bit;
+            ++binCount;
+        }
+    }
+    return (hasBack && hasFront) || binCount >= 5;
 }
 
 }

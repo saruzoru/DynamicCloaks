@@ -28,6 +28,8 @@ void SnapshotArmour(const ActorShell& a, dc::FrameInput& in);
 bool FillPose(ActorShell& a, dc::M34* bones, dc::OuterGearBox* gear, std::uint32_t& gearCount,
               dc::OuterGearBox* hip = nullptr, std::uint32_t* hipCount = nullptr);
 
+void PlaceBackPair(ActorShell& a,dc::FrameInput& in,float maxOffset);
+
 void ApplyClearances(ActorShell& a, const dc::GearClearance* clr, std::uint32_t count, float dt, bool enable,
                      float maxOffset);
 

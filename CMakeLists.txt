@@ -29,6 +29,7 @@ add_library(cloth_sim STATIC
 )
 target_include_directories(cloth_sim PUBLIC src)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline.cpp")
 add_executable(cloak_offline tests/offline.cpp)
 target_link_libraries(cloak_offline PRIVATE cloth_sim)
 
@@ -36,6 +37,24 @@ add_executable(mv_offline tests/mv_offline.cpp src/cloak_mv.cpp)
 target_include_directories(mv_offline PRIVATE src)
 target_compile_definitions(mv_offline PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(mv_offline PRIVATE d3d11 d3dcompiler)
+
+add_executable(guard_offline tests/guard_offline.cpp src/load_guard.cpp)
+target_include_directories(guard_offline PRIVATE src)
+target_compile_definitions(guard_offline PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cape_cut_offline.cpp")
+add_executable(draw_offline tests/draw_offline.cpp)
+target_include_directories(draw_offline PRIVATE src)
+add_executable(cape_draw_offline tests/cape_draw_offline.cpp)
+target_include_directories(cape_draw_offline PRIVATE src)
+add_executable(collar_fit_offline tests/collar_fit_offline.cpp)
+target_include_directories(collar_fit_offline PRIVATE src)
+add_executable(cape_cut_offline tests/cape_cut_offline.cpp)
+target_include_directories(cape_cut_offline PRIVATE src)
+
+endif()
 
 option(DC_BUILD_PLUGIN "Build the SKSE plugin (needs CommonLibSSE-NG)" ON)
 if(DC_BUILD_PLUGIN)
@@ -59,6 +78,13 @@ if(DC_BUILD_PLUGIN)
     src/shell_game.cpp
     src/world.cpp
     src/menu.cpp
+    src/menu_ui.cpp
+    src/preview_sim.cpp
+    src/preview_draw.cpp
+    src/preview_run.cpp
+    src/preview_game.cpp
+    src/load_guard.cpp
+    src/load_guard_game.cpp
   )
   target_link_libraries(DynamicCloaks PRIVATE cloth_sim CommonLibSSE::CommonLibSSE d3d11 version)
   target_precompile_headers(DynamicCloaks PRIVATE src/pch.h)

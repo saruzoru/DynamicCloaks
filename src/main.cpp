@@ -19,7 +19,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "1.27.2";
+constexpr const char* kVersion = "1.28.0";
 
 using Clock = std::chrono::steady_clock;
 
@@ -1227,7 +1227,7 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
 }
 
 SKSEPluginInfo(
-    .Version = {1, 27, 2, 0},
+    .Version = {1, 28, 0, 0},
     .Name = "DynamicCloaks",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

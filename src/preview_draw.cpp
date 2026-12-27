@@ -166,44 +166,36 @@ bool Painter::fill(ID3D11Device* dev, ID3D11DeviceContext* ctx, int slot, const 
 
 bool Painter::paint(ID3D11Device* dev, ID3D11DeviceContext* ctx, CompileFn compile, const Frame& frame, const View& view,
                     const TextureFn& texture, unsigned width, unsigned height, std::string& why) {
-    if (!dev || !ctx || !frame.still || width < 8 || height < 8 || width > 4096 || height > 4096) { why = "nothing to draw"; return false; }
+    picking::Camera cam;
+    if (!dev || !ctx || !frame.still || !cam.set(view,width,height)) { why = "nothing to draw"; return false; }
+    const auto& indices = view.armourOnly ? frame.still->armourIndices : frame.indices;
+    const auto& batches = view.armourOnly ? frame.still->armourBatches : frame.batches;
     if (!setup(dev, compile, why)) return false;
     if (!resize(dev, width, height)) { why = "no memory for the picture"; return false; }
     if (shown_ != frame.still) {
         if (!fill(dev, ctx, 0, frame.still->verts.data(), frame.still->verts.size() / 4)) { why = "no memory for the armour"; return false; }
         shown_ = frame.still;
     }
-    if (!fill(dev, ctx, 1, frame.live.data(), frame.live.size() / 4)) { why = "no memory for the cape"; return false; }
-    if (!ib_ || iroom_ < frame.indices.size()) {
+    if (!view.armourOnly && !fill(dev, ctx, 1, frame.live.data(), frame.live.size() / 4)) { why = "no memory for the cape"; return false; }
+    if (!ib_ || iroom_ < indices.size()) {
         Rel(ib_);
-        iroom_ = frame.indices.size() + frame.indices.size() / 4 + 64;
+        iroom_ = indices.size() + indices.size() / 4 + 64;
         D3D11_BUFFER_DESC bd{UINT(iroom_ * 4), D3D11_USAGE_DYNAMIC, D3D11_BIND_INDEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         if (FAILED(dev->CreateBuffer(&bd, nullptr, &ib_))) { iroom_ = 0; why = "no memory for the triangles"; return false; }
     }
     D3D11_MAPPED_SUBRESOURCE ms{};
     if (FAILED(ctx->Map(ib_, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) { why = "the graphics card refused the triangles"; return false; }
-    std::memcpy(ms.pData, frame.indices.data(), frame.indices.size() * 4);
+    if (!indices.empty()) std::memcpy(ms.pData, indices.data(), indices.size() * 4);
     ctx->Unmap(ib_, 0);
 
-    const float fov = 0.55f, aspect = float(width) / float(height);
-    const float half = 73.0f * std::max(1.0f, 0.66f / aspect);
-    const float away = half / std::tan(fov * 0.5f) * std::clamp(view.distance, 0.2f, 2.0f);
-    const float zoom = std::clamp(view.distance, 0.2f, 1.0f);
-    const V3 mid{0, 0, -28.0f * zoom - 2.0f * (1 - zoom)};
-    const float cp = std::cos(view.pitch), sp = std::sin(view.pitch);
-    const V3 out{std::sin(view.yaw) * cp, std::cos(view.yaw) * cp, sp};
-    const V3 eye = mid + out * away;
-    const V3 fwd = out * -1.0f;
-    const V3 right = unitOr(cross(fwd, {0, 0, 1}), {1, 0, 0});
-    const V3 up = cross(right, fwd);
-    const float nearZ = std::max(2.0f, away - 260.0f), farZ = away + 260.0f, f = 1.0f / std::tan(fov * 0.5f);
+    const auto eye = cam.eye, fwd = cam.fwd;
     Constants c{};
-    const V3 rows[3] = {right * (f / aspect), up * f, fwd};
+    const V3 rows[2] = {cam.right * cam.sx + fwd * cam.dx, cam.up * cam.sy + fwd * cam.dy};
     for (int r = 0; r < 2; ++r) {
         c.vp[r][0] = rows[r].x; c.vp[r][1] = rows[r].y; c.vp[r][2] = rows[r].z; c.vp[r][3] = -dot(rows[r], eye);
     }
-    const float q = farZ / (farZ - nearZ);
-    c.vp[2][0] = fwd.x * q; c.vp[2][1] = fwd.y * q; c.vp[2][2] = fwd.z * q; c.vp[2][3] = -dot(fwd, eye) * q - nearZ * q;
+    const float q = cam.farZ / (cam.farZ - cam.nearZ);
+    c.vp[2][0] = fwd.x * q; c.vp[2][1] = fwd.y * q; c.vp[2][2] = fwd.z * q; c.vp[2][3] = -dot(fwd, eye) * q - cam.nearZ * q;
     c.vp[3][0] = fwd.x; c.vp[3][1] = fwd.y; c.vp[3][2] = fwd.z; c.vp[3][3] = -dot(fwd, eye);
     c.eye[0] = eye.x; c.eye[1] = eye.y; c.eye[2] = eye.z;
     c.look[3] = float(frame.still->verts.size() / 8);
@@ -237,11 +229,11 @@ bool Painter::paint(ID3D11Device* dev, ID3D11DeviceContext* ctx, CompileFn compi
     ctx->PSSetConstantBuffers(0, 1, &cb_);
     ctx->PSSetSamplers(0, 1, &sampler_);
     bool ok = true;
-    for (const auto& b : frame.batches) {
-        if (!b.count || b.look >= frame.still->looks.size()) continue;
+    for (const auto& b : batches) {
+        if (!b.count || b.look >= frame.still->looks.size() || (view.armourOnly && !picking::drawable(*frame.still,b))) continue;
         const auto& look = frame.still->looks[b.look];
         auto* srv = (!b.red || look.cutout) && texture ? texture(look) : nullptr;
-        c.look[0] = look.cutout && srv ? 1.0f : 0.0f;
+        c.look[0] = look.cutout && srv && !view.armourOnly ? 1.0f : 0.0f;
         c.look[1] = b.red ? 1.0f : 0.0f;
         c.look[2] = srv ? 1.0f : 0.0f;
         for (int k = 0; k < 3; ++k) c.tint[k] = look.tint[k];

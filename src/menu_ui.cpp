@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Saruzoru
 #include "menu_ui.h"
 
+#include "point_fit.h"
 #include "preview_run.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -87,6 +89,13 @@ struct Api {
     void (*dummy)(ImVec2) = nullptr;
     void (*setPos)(ImVec2) = nullptr;
     void (*pos)(ImVec2*) = nullptr;
+
+    void (*mousePos)(ImVec2*) = nullptr;
+    bool (*itemClicked)(int) = nullptr;
+    bool (*mouseDown)(int) = nullptr;
+    bool (*mouseReleased)(int) = nullptr;
+    void (*line)(void*, ImVec2, ImVec2, unsigned, float) = nullptr;
+    void (*disc)(void*, ImVec2, float, unsigned, int) = nullptr;
     int button_ = -1, buttonHot = -1, buttonDown = -1;
 } g;
 
@@ -114,6 +123,23 @@ struct Listing {
     bool reveal = false;
 };
 using Pair = std::pair<std::string, std::string>;
+
+struct PointEditor {
+    Pair pair;
+    bool open = false, placing = false;
+    int group = 0, selected = -1;
+    dc::preview::View camera{};
+    struct Change {
+        dc::PointFit previous;
+        int group, selected;
+    };
+    std::vector<Change> undo;
+    int button = -1, pressed = -1;
+    bool moved = false;
+    ImVec2 origin, last;
+    std::string hint;
+    Clock::time_point until{};
+};
 
 struct State {
     Config edit;
@@ -157,6 +183,7 @@ struct State {
     char exportName[64]{};
     bool dragging = false;
     dc::preview::View view;
+    PointEditor points;
     std::optional<float> turnTo;
     bool wheelReady = false;
     std::string shown;
@@ -249,6 +276,7 @@ constexpr const char* kLevels[4] = {"this combo", "this cape on any armour", "an
 
 void Keep(const std::string& cape, const std::string& armour, Level level) {
     const auto set = Look(cape, armour).set;
+    if (!set.fit.points.empty() && !cape.empty() && !armour.empty()) level = Level::Combo;
     s.drafts.erase({cape, armour});
     if ((level == Level::Cape || level == Level::Armour) && !cape.empty() && !armour.empty())
         SetComboEnabled(s.edit, cape, armour, false);
@@ -645,14 +673,14 @@ void Arrow(ImVec2 mid, float size, bool down, unsigned color) {
     else g.triangle(dl, {mid.x - size * .6f, mid.y - size}, {mid.x - size * .6f, mid.y + size}, {mid.x + size * .7f, mid.y}, color);
 }
 
-bool Lit(const std::string& label, bool on, std::string_view tip = {}) {
+bool Lit(const std::string& label, bool on, std::string_view tip = {}, ImVec2 size = {}) {
     if (on) {
         g.pushColor(kColText, {0.05f, 0.06f, 0.07f, 1});
         g.pushColor(g.button_, {1, 1, 1, 1});
         g.pushColor(g.buttonHot, {0.86f, 0.87f, 0.88f, 1});
         g.pushColor(g.buttonDown, {0.8f, 0.8f, 0.8f, 1});
     }
-    const bool hit = g.button(label.c_str(), ImVec2{});
+    const bool hit = g.button(label.c_str(), size);
     if (on) g.popColor(4);
     if (!tip.empty()) Tip(tip);
     return hit;
@@ -1074,6 +1102,267 @@ void DrawList(bool armour, ImVec2 size) {
     g.endChild();
 }
 
+constexpr float kPi = 3.14159265f;
+constexpr const char* kPointNames[] = {"Inner collar", "Outer collar", "Cape edge"};
+constexpr unsigned kPointColors[] = {Rgb(95, 219, 249), Rgb(255, 190, 74), Rgb(225, 141, 244)};
+constexpr const char* kPointHelp[] = {
+    "Click around the neck opening in order. The loop closes automatically.",
+    "Trace a wider loop around the shoulders, outside the inner collar.",
+    "Click from one shoulder to the other across the back. Include the centre."
+};
+
+bool HasPointInput() {
+    return g.mousePos && g.itemClicked && g.mouseDown && g.mouseReleased && g.line && g.disc;
+}
+
+const char* PointRequirement() {
+    if (!s.cape || s.cape->key.empty() || !s.armour || s.armour->key.empty()) return "Choose a cape on the left and armour on the right.";
+    if (s.cape->builtIn) return "Choose a cape worn separately from the armour.";
+    if (!HasPointInput()) return "Point editing needs the mouse and drawing tools in SKSE Menu Framework.";
+    return nullptr;
+}
+
+bool VisibleGroup(const dc::Fitting& fit, int group) {
+    return group == 2 ? fit.showCape() : fit.showCollar();
+}
+
+bool ActivePoints(const dc::Fitting& fit) {
+    return fit.points.enabled && fit.points.ready(fit.showCollar(), fit.showCape()) &&
+           dc::PointWarp::valid(fit.points, fit.showCollar(), fit.showCape());
+}
+
+void PointHint(std::string message) {
+    s.points.hint = std::move(message);
+    s.points.until = Clock::now() + std::chrono::seconds(3);
+}
+
+void PointCamera(bool top) {
+    auto& ed = s.points;
+    ed.button = -1;
+    s.turnTo.reset();
+    ed.camera = {};
+    ed.camera.yaw = kPi;
+    ed.camera.pitch = top ? 1.49f : .18f;
+    ed.camera.distance = top ? .43f : ed.placing ? .5f : .82f;
+    ed.camera.panY = top ? .04f : .22f;
+}
+
+void PointGroup(int group) {
+    auto& ed = s.points;
+    const bool switchAngle = !ed.placing || (ed.group == 2) != (group == 2);
+    ed.group = group;
+    ed.selected = ed.button = -1;
+    ed.placing = true;
+    ed.hint.clear();
+    if (switchAngle) PointCamera(group != 2);
+}
+
+void OpenPoints(const dc::Fitting& fit) {
+    auto& ed = s.points;
+    ed.open = s.fitOpen = true;
+    int group = fit.showCollar() ? 0 : 2;
+    for (int i = 0; i < 3; ++i)
+        if (VisibleGroup(fit, i) && int(fit.points.groups[i].size()) < dc::PointFit::minimum(i)) {
+            group = i;
+            break;
+        }
+    PointGroup(group);
+    PointCamera(group != 2);
+    s.scope = Level::Combo;
+    s.wheelReady = false;
+}
+
+void ClosePoints() {
+    s.points.open = s.points.placing = false;
+    s.points.button = -1;
+    s.turnTo.reset();
+    s.wheelReady = false;
+}
+
+void PointPair(const std::string& cape, const std::string& armour) {
+    if (s.points.pair.first == cape && s.points.pair.second == armour) return;
+    if (s.points.open) ClosePoints();
+    s.points = {};
+    s.points.pair = {cape, armour};
+}
+
+bool PointButton(const std::string& label) {
+    const char* needs = PointRequirement();
+    const auto cape = KeyOf(s.cape), armour = KeyOf(s.armour);
+    const bool inactive = !needs && Inactive(cape, armour);
+    const bool confirm = s.edit.forceGlobal || inactive;
+    bool start = false;
+    {
+        Only available(!needs, needs);
+        if (Lit(label, s.points.open, "Switch to Move and fit for this combo. Place points on the armour to shape the collar and cape.") &&
+            !s.points.open && !needs) {
+            if (confirm) g.openPopup("pointOverrides", 0);
+            else start = true;
+        }
+    }
+    if (!needs && Popup("pointOverrides")) {
+        Text("Fit this combo with points?");
+        Quiet(s.cape->name + " on " + s.armour->name);
+        if (s.edit.forceGlobal) Wrapped("Turning off Force global restores all active overrides.");
+        if (inactive) Wrapped("This also turns on the saved override for this combo.");
+        if (Button(s.edit.forceGlobal ? "Turn off Force global and edit" : "Enable override and edit")) {
+            s.edit.forceGlobal = false;
+            if (inactive) SetComboEnabled(s.edit, cape, armour, true);
+            Changed(true);
+            ++s.rev;
+            start = true;
+            g.closePopup();
+        }
+        Next();
+        if (Button("Cancel##points")) g.closePopup();
+        g.endPopup();
+    }
+    if (start) {
+        PointPair(cape, armour);
+        s.editAll = false;
+        s.picked = true;
+        s.setupTab = 0;
+        s.note.clear();
+        auto set = Look(cape, armour).set;
+        if (set.mode != CapeMode::Full) {
+            set.mode = CapeMode::Full;
+            Draft(cape, armour, set);
+        }
+        OpenPoints(set.fit);
+    }
+    return start;
+}
+
+void PointChange(Setup& set, dc::PointFit next, int selected = -1) {
+    auto& ed = s.points;
+    if (next.empty()) next.enabled = false;
+    if (set.fit.points == next) return;
+    if (ed.undo.size() >= 48) ed.undo.erase(ed.undo.begin());
+    ed.undo.push_back({set.fit.points, ed.group, ed.selected});
+    ed.selected = selected;
+    ed.hint.clear();
+    set.fit.points = std::move(next);
+    s.scope = Level::Combo;
+    Draft(ed.pair.first, ed.pair.second, set);
+}
+
+void PointCanvas(Setup& set, const dc::preview::Frame& frame, dc::preview::View& view,
+                 unsigned width, unsigned height, ImVec2 at, ImVec2 size, float bottom) {
+    auto& ed = s.points;
+    const bool placing = ed.placing && VisibleGroup(set.fit, ed.group);
+    const auto& groups = set.fit.points.groups;
+    const auto& group = groups[ed.group];
+    ImVec2 mouse;
+    g.mousePos(&mouse);
+    const bool inside = mouse.x >= at.x && mouse.x < at.x + size.x && mouse.y >= at.y && mouse.y < bottom;
+    const bool hover = inside && g.hovered(0);
+    const float radius = std::max(4.f, Em() * .42f);
+    const auto project = [&](const dc::V3& p, ImVec2& point) {
+        float x{}, y{};
+        if (!dc::preview::ProjectArmour(frame, view, width, height, p, x, y)) return false;
+        point = {at.x + x * size.x / float(width), at.y + y * size.y / float(height)};
+        return point.y < bottom;
+    };
+    struct Mark { ImVec2 screen; bool shown = false; };
+    std::array<std::array<Mark, dc::PointFit::kLimit>, 3> marks{};
+    int nearest = -1;
+    float best = radius * radius * 4.f;
+    if (placing) for (int i = 0; i < 3; ++i) {
+        if (!VisibleGroup(set.fit, i)) continue;
+        for (std::size_t j = 0; j < std::min(groups[i].size(), marks[i].size()); ++j) {
+            auto& m = marks[i][j];
+            m.shown = project(groups[i][j], m.screen);
+            if (!m.shown || !hover || i != ed.group) continue;
+            const float dx = mouse.x - m.screen.x, dy = mouse.y - m.screen.y;
+            if (dx * dx + dy * dy < best) { nearest = int(j); best = dx * dx + dy * dy; }
+        }
+    }
+    if (hover && (g.itemClicked(0) || g.itemClicked(1))) {
+        ed.button = g.itemClicked(1) ? 1 : 0;
+        ed.moved = false;
+        ed.origin = ed.last = mouse;
+        ed.pressed = ed.button == 0 ? nearest : -1;
+        if (ed.pressed >= 0) ed.selected = ed.pressed;
+        s.turnTo.reset();
+    }
+    const bool held = ed.button >= 0 && g.mouseDown(ed.button);
+    const bool released = ed.button >= 0 && g.mouseReleased(ed.button);
+    if (ed.button >= 0 && !held && !released) ed.button = -1;
+    if (ed.button >= 0) {
+        const float threshold = std::max(3.f, Em() * .26f);
+        const float dx = mouse.x - ed.origin.x, dy = mouse.y - ed.origin.y;
+        ed.moved |= dx * dx + dy * dy > threshold * threshold;
+    }
+    const bool moving = placing && ed.button == 0 && ed.moved && ed.pressed >= 0 && ed.pressed < int(group.size());
+    const bool add = placing && ed.button == 0 && !ed.moved && ed.pressed < 0 && released;
+    dc::V3 hit{};
+    const bool landed = (moving || add) && inside &&
+        dc::preview::PickArmour(frame, view, width, height, (mouse.x - at.x) * float(width) / size.x,
+                                (mouse.y - at.y) * float(height) / size.y, hit);
+    if (moving && landed && ed.pressed < int(dc::PointFit::kLimit))
+        marks[ed.group][ed.pressed] = {mouse, true};
+    if (placing) {
+        auto* dl = g.draw();
+        g.clip(dl, at, {at.x + size.x, bottom}, true);
+        for (int layer = 1; layer <= 3; ++layer) {
+            const int i = (ed.group + layer) % 3;
+            const bool active = i == ed.group;
+            const auto n = std::min(groups[i].size(), marks[i].size());
+            const auto color = kPointColors[i] & (active ? 0xffffffffu : 0x9fffffffu);
+            const float stroke = active ? std::max(1.6f, Em() * .14f) : 1.4f;
+            for (std::size_t j = 0; j < n; ++j) {
+                if (!j && (i == 2 || int(n) < dc::PointFit::minimum(i))) continue;
+                const auto& a = marks[i][j ? j - 1 : n - 1];
+                const auto& b = marks[i][j];
+                if (!a.shown || !b.shown) continue;
+                g.line(dl, a.screen, b.screen, Rgb(8, 10, 12, 165), stroke + 2.f);
+                g.line(dl, a.screen, b.screen, color, stroke);
+            }
+            for (std::size_t j = 0; j < n; ++j) {
+                const auto& m = marks[i][j];
+                if (!m.shown) continue;
+                const bool picked = active && (ed.selected == int(j) || nearest == int(j));
+                const float r = radius * (active ? 1.f : .65f);
+                if (picked) g.disc(dl, m.screen, r + 3.5f, kWhite, 18);
+                g.disc(dl, m.screen, r + 1.6f, Rgb(10, 12, 14), 18);
+                g.disc(dl, m.screen, r, color, 18);
+                if (active && (picked || !j || j + 1 == n)) {
+                    const auto label = std::to_string(j + 1);
+                    ImVec2 p{m.screen.x + r + 4.f, m.screen.y - Em() * .55f};
+                    g.fill(dl, p, p + ImVec2{WidthOf(label) + 4.f, Em() * 1.1f}, Rgb(12, 15, 18, 214), 2.f, 0);
+                    g.drawText(dl, p + ImVec2{2.f, 0.f}, kWhite, label.c_str(), nullptr);
+                }
+            }
+        }
+        g.unclip(dl);
+    }
+    if (released && (add || moving)) {
+        if (!landed || !dc::PointFit::inBounds(hit)) PointHint(moving ? "Move cancelled. Release on the armour." : "Click a visible armour surface.");
+        else if (add && int(group.size()) >= int(dc::PointFit::kLimit))
+            PointHint("This line has 16 points. Move or remove a point.");
+        else {
+            auto next = set.fit.points;
+            if (next.empty()) next.enabled = true;
+            auto& line = next.groups[ed.group];
+            if (add) line.push_back(hit);
+            else line[ed.pressed] = hit;
+            const int selected = add ? int(line.size()) - 1 : ed.pressed;
+            PointChange(set, std::move(next), selected);
+        }
+    } else if (ed.button >= 0 && ed.moved && !moving) {
+        const float dx = mouse.x - ed.last.x, dy = mouse.y - ed.last.y;
+        if (ed.button == 1) {
+            view.panX = std::clamp(view.panX + dx / size.x, -1.f, 1.f);
+            view.panY = std::clamp(view.panY + dy / size.y, -1.5f, 1.5f);
+        } else {
+            view.yaw = std::remainder(view.yaw + dx * .5f * kPi / 180, 2 * kPi);
+            view.pitch = std::clamp(view.pitch + dy * .3f * kPi / 180, -1.56f, 1.56f);
+        }
+        ed.last = mouse;
+    }
+    if (released) ed.button = -1;
+}
+
 void AskPreview(const Setup& set) {
     if (!s.edit.preview || !s.cape || !s.armour || !s.game.loadPreview || !s.game.paint) return;
     const bool fitted = set.mode == CapeMode::Full;
@@ -1095,21 +1384,25 @@ void AskPreview(const Setup& set) {
     if (fitted) o.fit = set.fit;
     o.meshSubdivide = std::clamp(set.meshSubdivide, 0, 3);
     o.shell = set.bodyShell;
-    o.running = s.run;
-    o.mark = s.mark;
+    o.placing = s.points.open && s.points.placing;
+    o.running = !o.placing && s.run;
+    o.mark = !o.placing && s.mark;
     preview::Set(o);
 }
 
-void DrawView(ImVec2 size, const Setup& set) {
+void DrawView(ImVec2 size, Setup& set) {
     ImVec2 at;
     g.pos(&at);
+    auto& ed = s.points;
+    auto& view = ed.open ? ed.camera : s.view;
+    view.armourOnly = ed.open && ed.placing;
     AskPreview(set);
 
     const bool open = g.beginChild("view", size, 0, 8);
     if (open) {
         const float mid = std::floor(size.y);
         if (const float moved = g.scroll() - mid; s.wheelReady && std::fabs(moved) > 1.0f)
-            s.view.distance = std::clamp(s.view.distance * std::pow(1.1f, std::clamp(moved / (Em() * 5.0f), -4.0f, 4.0f)), 0.3f, 1.4f);
+            view.distance = std::clamp(view.distance * std::pow(1.1f, std::clamp(moved / (Em() * 5.0f), -4.0f, 4.0f)), ed.open ? .2f : .3f, 1.4f);
         s.wheelReady = std::fabs(g.scroll() - mid) <= 1.0f || s.wheelReady;
         g.setScroll(mid);
         ImVec2 top;
@@ -1119,6 +1412,9 @@ void DrawView(ImVec2 size, const Setup& set) {
         const ImVec2 end = at + size;
         g.fill(dl, at, end, Rgb(53, 62, 66), 0, 0);
         std::string say;
+        std::shared_ptr<const dc::preview::Frame> shown;
+        const float fine = std::min(1.0f, 1400.0f / std::max(size.x, size.y));
+        const auto width = unsigned(std::max(16.0f, size.x * fine)), height = unsigned(std::max(16.0f, size.y * fine));
         if (!s.edit.preview) {
             g.setPos({at.x + std::max(0.f, (size.x - WidthOf("Enable preview") - Em()) * .5f), at.y + size.y * .45f});
             if (Button("Enable preview", "Show the selected cape and armour in Cape Studio.")) {
@@ -1132,18 +1428,18 @@ void DrawView(ImVec2 size, const Setup& set) {
             std::string why;
             const auto frame = preview::Now(state, why);
             if (state == preview::State::Failed) say = why;
-            else if (!frame) say = "Loading preview...";
+            else if (!frame || (frame->placementOnly && !view.armourOnly)) say = "Loading preview...";
             else {
                 if (s.turnTo) {
                     constexpr float kTurn = 6.2831853f;
-                    const float left = std::remainder(*s.turnTo - s.view.yaw, kTurn);
-                    s.view.yaw += left * .2f;
-                    if (std::fabs(left) < .01f) { s.view.yaw = *s.turnTo; s.turnTo.reset(); }
+                    const float left = std::remainder(*s.turnTo - view.yaw, kTurn);
+                    view.yaw += left * .2f;
+                    if (std::fabs(left) < .01f) { view.yaw = *s.turnTo; s.turnTo.reset(); }
                 }
-                const float fine = std::min(1.0f, 1400.0f / std::max(size.x, size.y));
-                if (void* picture = s.game.paint(*frame, s.view, unsigned(std::max(16.0f, size.x * fine)), unsigned(std::max(16.0f, size.y * fine)), why))
+                if (void* picture = s.game.paint(*frame, view, width, height, why)) {
                     g.image(dl, picture, at, end, {0, 0}, {1, 1}, kWhite);
-                else say = why;
+                    shown = frame;
+                } else say = why;
             }
         }
         if (!say.empty()) {
@@ -1156,29 +1452,55 @@ void DrawView(ImVec2 size, const Setup& set) {
         if (s.editAll) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Global preview");
         else if (s.edit.forceGlobal) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Paused by Force global");
 
-        const bool twoRows = WidthOf("BackSideFrontRunMark clips") + Em() * 7.5f > size.x - 2 * m;
-        g.setPos({at.x + m, end.y - RowHeight() - m - (twoRows ? RowHeight() + m : 0.f)});
-        constexpr float kPi = 3.14159265f;
-        if (Button("Back")) s.turnTo = kPi;
-        Next();
-        if (Button("Side")) s.turnTo = kPi * .5f;
-        Next();
-        if (Button("Front")) s.turnTo = 0.0f;
-        if (twoRows) g.setPos({at.x + m, end.y - RowHeight() - m});
-        else Next();
-        if (Lit("Run", s.run, "Shows how the cape moves when you run.")) s.run = !s.run;
-        Next();
-        if (Lit("Mark clips", s.mark, "Marks armour poking through the cape in red.")) s.mark = !s.mark;
-        g.setPos(at);
-        g.area("##turn", size, 0);
-        if (g.active()) {
-            ImVec2 d;
-            g.dragDelta(&d, 0, 0.0f);
-            if (d.x || d.y) {
-                s.turnTo.reset();
-                s.view.yaw = std::remainder(s.view.yaw + d.x * .5f * kPi / 180, 2 * kPi);
-                s.view.pitch = std::clamp(s.view.pitch + d.y * .3f * kPi / 180, -.6f, 1.05f);
-                g.dragReset(0);
+        if (ed.open) {
+            const bool twoRows = !ed.placing || WidthOf("BackSideFrontTopReset view") + Em() * 7.5f > size.x - 2 * m;
+            const float bottom = end.y - (RowHeight() + m) * (twoRows ? 2.f : 1.f) - m * .5f;
+            if (shown && bottom > at.y) {
+                g.setPos(at);
+                g.area("##pointCanvas", {size.x, bottom - at.y}, 3);
+                PointCanvas(set, *shown, view, width, height, at, size, bottom);
+            } else ed.button = -1;
+            g.setPos({at.x + m, bottom + m * .5f});
+            if (Button("Back")) PointCamera(false);
+            Next();
+            if (Button("Side")) { PointCamera(false); view.yaw = kPi * .5f; }
+            Next();
+            if (Button("Front")) { PointCamera(false); view.yaw = 0.f; }
+            Next();
+            if (Button("Top", "Look down on the neck and shoulders.")) PointCamera(true);
+            if (twoRows) g.setPos({at.x + m, end.y - RowHeight() - m});
+            else Next();
+            if (Button("Reset view", "Restore the full figure.")) { view = {}; s.turnTo.reset(); }
+            if (!ed.placing) {
+                Next();
+                if (Lit("Run", s.run)) s.run = !s.run;
+                Next();
+                if (Lit("Mark clips", s.mark)) s.mark = !s.mark;
+            }
+        } else {
+            const bool twoRows = WidthOf("BackSideFrontRunMark clips") + Em() * 7.5f > size.x - 2 * m;
+            g.setPos({at.x + m, end.y - RowHeight() - m - (twoRows ? RowHeight() + m : 0.f)});
+            if (Button("Back")) s.turnTo = kPi;
+            Next();
+            if (Button("Side")) s.turnTo = kPi * .5f;
+            Next();
+            if (Button("Front")) s.turnTo = 0.0f;
+            if (twoRows) g.setPos({at.x + m, end.y - RowHeight() - m});
+            else Next();
+            if (Lit("Run", s.run, "Shows how the cape moves when you run.")) s.run = !s.run;
+            Next();
+            if (Lit("Mark clips", s.mark, "Marks armour poking through the cape in red.")) s.mark = !s.mark;
+            g.setPos(at);
+            g.area("##turn", size, 0);
+            if (g.active()) {
+                ImVec2 d;
+                g.dragDelta(&d, 0, 0.0f);
+                if (d.x || d.y) {
+                    s.turnTo.reset();
+                    s.view.yaw = std::remainder(s.view.yaw + d.x * .5f * kPi / 180, 2 * kPi);
+                    s.view.pitch = std::clamp(s.view.pitch + d.y * .3f * kPi / 180, -.6f, 1.05f);
+                    g.dragReset(0);
+                }
             }
         }
         g.setPos(top);
@@ -1284,9 +1606,8 @@ bool ResetButton(const std::string& id, bool changed, const std::string& tip, co
 void MyFittings(const std::string& cape, const std::string& armour, const Setup& set) {
     if (!Popup("fittings")) return;
     auto& list = s.edit.fittings;
-    Text("Keep stores all three sections.");
-    Text("Loading a fitting leaves placement unchanged.");
-    Quiet("Save in Cape Studio keeps placement too.");
+    Wrapped("Keep stores the sliders and visible parts.");
+    Quiet("Save this combo to keep points and shoulder placement.");
     Gap();
     Quiet(list.empty() ? "No fittings kept yet." : "Use a fitting");
     int use = -1, drop = -1;
@@ -1301,8 +1622,10 @@ void MyFittings(const std::string& cape, const std::string& armour, const Setup&
     if (Button("Keep", "Enter an existing name to replace that fitting.") || typed) {
         if (const auto name = FittingName(s.name); !name.empty()) {
             const auto it = std::find_if(list.begin(), list.end(), [&](const auto& f) { return f.name == name; });
-            if (it != list.end()) { it->fit = set.fit; it->fromPreset = false; }
-            else list.push_back({name, set.fit, false});
+            auto values = set.fit;
+            values.points = {};
+            if (it != list.end()) { it->fit = values; it->fromPreset = false; }
+            else list.push_back({name, values, false});
             Changed(true);
             s.note = "Fitting \"" + name + "\" kept in My fittings.";
             s.name[0] = 0;
@@ -1312,8 +1635,9 @@ void MyFittings(const std::string& cape, const std::string& armour, const Setup&
     if (use >= 0) {
         auto to = set;
         to.fit = list[use].fit;
+        to.fit.points = set.fit.points;
         Draft(cape, armour, to);
-        s.note = "Loaded \"" + list[use].name + "\". Placement unchanged.";
+        s.note = "Loaded \"" + list[use].name + "\". Points and placement unchanged.";
         g.closePopup();
     }
     if (drop >= 0) {
@@ -1402,8 +1726,11 @@ void FitFields(const std::string& cape, const std::string& armour, Setup& set, c
         labelWidth = std::max(labelWidth, WidthOf(Marked(row.name, true)) + Em() * .35f);
     }
     bool changed = false, immediate = false;
+    const bool byPoints = ActivePoints(set.fit);
     const auto edit = [&](const FitRow& row) {
         if (row.heading) Title(row.heading);
+        Only available(!byPoints || row.unit == Unit::Toggle || row.slot == Fit::CollarStart,
+                       "Turn off Use points to adjust the shape with sliders.");
         if (EditFitRow(row, set.fit.v[row.slot], base.v[row.slot], reference, labelWidth, immediate)) changed = true;
     };
     for (const auto& row : kFit)
@@ -1425,6 +1752,122 @@ void FitTextSize(float target) {
     g.fontScale(target / std::max(1.f, Em()));
 }
 
+void PointSwitch(Setup& set) {
+    if (set.fit.points.empty()) return;
+    auto& ed = s.points;
+    bool enabled = set.fit.points.enabled;
+    if (g.checkbox("Use points##enablepoints", &enabled)) {
+        auto next = set.fit.points;
+        next.enabled = enabled;
+        PointChange(set, std::move(next), ed.selected);
+    }
+    Tip("Uses points for the visible parts. Turn off to use the sliders without losing any points.");
+    const auto& f = set.fit;
+    if (!f.showCollar() && !f.showCape()) Colored(kNote, "Both parts are hidden.");
+    else if (!enabled) Quiet("Using sliders. Your points are kept.");
+    else if (!f.points.ready(f.showCollar(), f.showCape()))
+        Colored(kNote, "Sliders apply until each visible line has enough points.");
+    else if (!ActivePoints(f))
+        Colored(kBad, f.showCollar() && !dc::PointWarp::valid(f.points, true, false)
+                    ? "Using sliders. Keep the inner loop inside the outer loop. Avoid crossing lines."
+                    : "Using sliders. Space the cape points apart from shoulder to shoulder.");
+    else Colored(kGood, ed.open ? "Point fit active for this combo." : "Points control the shape. Turn off to use sliders.");
+}
+
+void PointFields(Setup& set, const Fit& base) {
+    auto& ed = s.points;
+    auto& fit = set.fit;
+    const auto& points = fit.points;
+    const float width = Width();
+    if (Lit("Place points##armour", ed.placing, "Hide the cloak in the preview and mark the armour.")) {
+        ed.placing = true;
+        PointCamera(ed.group != 2);
+    }
+    Next();
+    if (Lit("Preview fit##cloak", !ed.placing, "Show the fitted cloak. Point editing pauses.") && ed.placing) {
+        ed.placing = false;
+        PointCamera(false);
+    }
+    if (!s.edit.preview) Colored(kNote, "Enable the preview to place points.");
+    if (!ed.placing) Quiet("Choose a line to resume editing.");
+    else if (!fit.showCollar() && !fit.showCape()) Colored(kNote, "Show a part to place points.");
+    else Quiet("Choose a line. Add up to 16 points.");
+    const float pad = Em() * 1.35f;
+    const float lineWidth = std::min(width * .58f, std::max(WidthOf("Outer collar") + Em() * 2.f, Em() * 7.f));
+    for (int i = 0; i < 3; ++i) {
+        const int count = int(points.groups[i].size());
+        const int minimum = dc::PointFit::minimum(i);
+        const bool visible = VisibleGroup(fit, i);
+        const bool picked = ed.placing && i == ed.group && visible;
+        ImVec2 start;
+        g.pos(&start);
+        g.disc(g.draw(), start + ImVec2{pad * .43f, RowHeight() * .5f}, Em() * .32f, visible ? kPointColors[i] : kFaint, 16);
+        g.setPos(start + ImVec2{pad, 0.f});
+        {
+            Only on(visible, "Show this part to edit its points.");
+            if (Lit(kPointNames[i], picked, kPointHelp[i], {lineWidth, 0.f})) PointGroup(i);
+        }
+        const auto text = !visible ? "Hidden" : count < minimum ? std::format("{} of {}", count, minimum) : std::format("{} points", count);
+        Write(start + ImVec2{pad + lineWidth + Em() * .45f, 0}, width - pad - lineWidth - Em() * .45f,
+              RowHeight(), !visible ? kDim : count >= minimum ? kGreen : kAmber, text);
+    }
+    if (ed.placing && VisibleGroup(fit, ed.group)) {
+        Wrapped(kPointHelp[ed.group]);
+        Quiet("Click to add. Drag a point to move it. Click a point to select it.");
+        if (!ed.hint.empty() && Clock::now() < ed.until) Colored(kNote, ed.hint);
+    }
+    {
+        Only canUndo(!ed.undo.empty(), "No point edits to undo.");
+        if (Button("Undo##point", "Undo the last point edit, including a cleared line.")) {
+            auto change = std::move(ed.undo.back());
+            ed.undo.pop_back();
+            PointGroup(change.group);
+            ed.selected = change.selected;
+            fit.points = std::move(change.previous);
+            Draft(ed.pair.first, ed.pair.second, set);
+        }
+    }
+    if (ed.placing && VisibleGroup(fit, ed.group)) {
+        const auto& group = points.groups[ed.group];
+        const bool picked = ed.selected >= 0 && ed.selected < int(group.size());
+        Next();
+        {
+            Only canRemove(picked, "Select a point in this line.");
+            if (Button(picked ? std::format("Remove {}###delpoint", ed.selected + 1) : "Remove###delpoint", "Remove the selected point.")) {
+                auto next = points;
+                auto& line = next.groups[ed.group];
+                if (ed.selected >= 0 && ed.selected < int(line.size())) {
+                    line.erase(line.begin() + ed.selected);
+                    PointChange(set, std::move(next));
+                }
+            }
+        }
+        if (WidthOf("UndoRemove 16Clear line") + Em() * 5.f < width) Next();
+        {
+            Only hasLine(!points.groups[ed.group].empty(), "This line is empty.");
+            if (Button("Clear line", "Remove every point in the selected line. Undo restores it.")) {
+                auto next = points;
+                next.groups[ed.group].clear();
+                PointChange(set, std::move(next));
+            }
+        }
+    }
+    Quiet("Drag to rotate. Right-drag to pan. Scroll to zoom.");
+    Gap();
+    PointSwitch(set);
+    Title("Visible parts");
+    bool immediate = false;
+    for (const auto& row : kFit) {
+        if (row.unit != Unit::Toggle) continue;
+        if (!EditFitRow(row, fit.v[row.slot], base.v[row.slot], "Global", 0.f, immediate)) continue;
+        if (!VisibleGroup(fit, ed.group) && (fit.showCollar() || fit.showCape())) PointGroup(fit.showCollar() ? 0 : 2);
+        Draft(ed.pair.first, ed.pair.second, set);
+    }
+    if (ResetButton("points", !points.empty(), "Clear all three lines for this combo. Undo restores them.", "Reset points"))
+        PointChange(set, {});
+    Quiet("Save this combo to keep the points. Hidden parts keep their points too.");
+}
+
 void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, Setup set) {
     const float textSize = Em();
     if (!g.beginChild("fit", size, 1, 0)) { g.endChild(); return; }
@@ -1432,14 +1875,33 @@ void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, Se
     const auto base = s.editAll ? Setup{} : Look("", "").set;
     const char* reference = s.editAll ? "Default" : "Global";
     const float width = Width();
-    g.alignText();
-    Text("Manual fit");
-    if (WidthOf("Manual fitMy fittings") + Em() * 3.5f < width) Next();
-    if (ListButton("My fittings", "fittings")) g.openPopup("fittings", 0);
-    Tip("Store or load all three sections. Placement stays as it is. Save keeps placement too.");
-    MyFittings(cape, armour, set);
-    if (WidthOf("Manual fitMy fittingsClose") + Em() * 7.f < width) Next();
-    if (Button("Close##fit", "Reopen Manual fit under Physics.")) s.fitOpen = false;
+    if (Lit("Sliders##fit", !s.points.open, "Adjust the whole cloak, collar and cape.") && s.points.open) {
+        ClosePoints();
+        g.setScroll(0.f);
+    }
+    g.sameLine(0.f, 1.f);
+    if (PointButton(Marked("Points", !set.fit.points.empty()) + "###fitpoints")) {
+        g.setScroll(0.f);
+        g.endChild();
+        return;
+    }
+    if (!s.points.open) {
+        if (WidthOf("SlidersPoints *My fittings") + Em() * 6.f < width) Next();
+        if (ListButton("My fittings", "fittings")) g.openPopup("fittings", 0);
+        Tip("Keep or load sliders and visible parts. Points and placement stay with this combo.");
+        MyFittings(cape, armour, set);
+    }
+    if (s.points.open || WidthOf("SlidersPoints *My fittingsClose") + Em() * 8.f < width) Next();
+    if (Button("Close##fit", "Reopen Manual fit under Physics.")) {
+        s.fitOpen = false;
+        if (s.points.open) ClosePoints();
+    }
+    if (s.points.open) {
+        PointFields(set, base.fit);
+        g.endChild();
+        return;
+    }
+    PointSwitch(set);
 
     const bool placed = set.tuckUnder != base.tuckUnder;
     int shoulder = int(set.tuckUnder);
@@ -1484,8 +1946,9 @@ void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, Se
     }
     if (inlineReset) Next();
     if (ResetButton("fit", placed || set.fit != base.fit,
-                    std::format("Restore {} values for placement and all three sections.", reference), "Reset all")) {
+                    std::format("Restore {} values for placement and all three sections. Clear this combo's points.", reference), "Reset all")) {
         set.tuckUnder = base.tuckUnder;
+        if (!set.fit.points.empty()) PointChange(set, {});
         set.fit = base.fit;
         Draft(cape, armour, set);
     }
@@ -1837,6 +2300,8 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             else StateOf(n);
 
             const auto narrow = Narrowest(armour);
+            const bool withPoints = !s.editAll && !n.set.fit.points.empty();
+            if (withPoints) s.scope = Level::Combo;
             {
                 const bool can = n.draft || (!s.editAll && (s.scope != narrow || n.from != narrow));
                 Only on(can, "Nothing to save.");
@@ -1847,9 +2312,13 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             }
             if (!s.editAll) {
                 Next();
-                if (ListButton(std::string("for ") + kLevels[int(s.scope)], "scope")) g.openPopup("scope", 0);
+                if (withPoints) {
+                    g.alignText();
+                    Text("for this combo");
+                    Tip("Points belong to this cape and armour. Reset points to save a broader setup.");
+                } else if (ListButton(std::string("for ") + kLevels[int(s.scope)], "scope")) g.openPopup("scope", 0);
             }
-            if (!s.editAll && Popup("scope")) {
+            if (!s.editAll && !withPoints && Popup("scope")) {
                 Quiet("Save these settings for");
                 for (const auto level : {Level::Combo, Level::Cape, Level::Armour, Level::All}) {
                     if (armour.empty() && (level == Level::Combo || level == Level::Armour)) continue;
@@ -1861,19 +2330,21 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             }
             if (!s.editAll) {
                 Next();
-                if (Button("Apply as global", "Copies this setup into Global settings.")) {
+                if (Button("Apply as global", "Copies these settings to Global. Points stay with this combo.")) {
                     s.edit.all = n.set;
+                    s.edit.all.fit.points = {};
                     SyncGlobal(s.edit);
                     s.drafts.erase(Pair{});
                     Changed(true);
                     ++s.rev;
-                    s.note = "Applied setup as Global settings.";
+                    s.note = withPoints ? "Copied settings to Global. Points stayed with this combo." : "Applied setup as Global settings.";
                 }
             }
             Next();
             if (ListButton("Load", "load")) g.openPopup("load", 0);
             if (Popup("load")) {
                 Quiet("Load the settings of");
+                Quiet("Points stay with the selected combo.");
                 const auto line = [&](const std::string& name, const Setup& from, int id) {
                     const auto text = std::format("{}  ({}{}{}{}{}{})##load{}", name, kModeShort[int(from.mode)],
                                                   Tucked(from) ? ", tuck under" : "",
@@ -1881,7 +2352,11 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
                                                   from.mode != CapeMode::Off && from.hideCape ? ", cape clipping to collar" : "",
                                                   from.mode != CapeMode::Off && from.hideCollar ? ", hide collar clipping" : "",
                                                   from.mode == CapeMode::Full && from.fit.any() ? ", manual fit" : "", id);
-                    if (g.selectable(text.c_str(), false, 0, {})) Draft(cape, armour, from);
+                    if (g.selectable(text.c_str(), false, 0, {})) {
+                        auto copy = from;
+                        copy.fit.points = n.set.fit.points;
+                        Draft(cape, armour, copy);
+                    }
                 };
                 line("GLOBAL", s.edit.all, -1);
                 for (int i = 0; i < int(s.edit.combos.size()); ++i) {
@@ -1895,6 +2370,8 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
                 Only on(n.draft, "Nothing was changed.");
                 if (Button("Reload", "Back to the last saved setting.")) {
                     s.drafts.erase({cape, armour});
+                    s.points.undo.clear();
+                    s.points.selected = s.points.button = -1;
                     s.changed = true;
                     ++s.rev;
                     s.note = "Back to the last saved setting.";
@@ -1903,7 +2380,11 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             if (!s.editAll) {
                 Next();
                 Only on(n.from != Level::All, "Nothing of its own is saved for it.");
-                if (Button("Forget", std::string("Removes the setting for ") + kLevels[int(n.from)] + ".")) Forget(cape, armour);
+                if (Button("Forget", std::string("Removes the setting for ") + kLevels[int(n.from)] + ".")) {
+                    Forget(cape, armour);
+                    s.points.undo.clear();
+                    s.points.selected = s.points.button = -1;
+                }
             }
             if (s.cape && s.armour) {
                 Next();
@@ -2022,6 +2503,8 @@ void DrawCapes() {
         }
         Tip("Overrides all per-cape and per-combo settings with Global at runtime without erasing saved overrides.");
         Next();
+        PointButton("Fit with points##top");
+        Next();
         if (Button("Apply global to all##topapply", "Overwrites and clears all saved per-cape and per-combo overrides with Global settings.")) {
             g.openPopup("apply_all_confirm", 0);
         }
@@ -2059,9 +2542,13 @@ void DrawCapes() {
     DrawList(false, {left, room.y});
     const auto cape = s.editAll ? std::string{} : KeyOf(s.cape);
     const auto armour = s.editAll ? std::string{} : KeyOf(s.armour);
-    const auto n = Look(cape, armour);
+    auto n = Look(cape, armour);
     const bool canFit = n.set.mode == CapeMode::Full && (s.editAll || (!cape.empty() && !Inactive(cape, armour)));
     const float fit = s.fitOpen && canFit ? std::min(Em() * 22.5f, middle * .48f) : 0.0f;
+    PointPair(cape, armour);
+    if (s.points.open && (!fit || s.editAll || s.edit.forceGlobal || PointRequirement())) ClosePoints();
+    if (s.points.open && !VisibleGroup(n.set.fit, s.points.group) && (n.set.fit.showCollar() || n.set.fit.showCape()))
+        PointGroup(n.set.fit.showCollar() ? 0 : 2);
     g.setPos({at.x + left + gap, at.y});
     DrawView({middle - (fit ? fit + gap : 0), view}, n.set);
     if (fit) {
@@ -2234,7 +2721,7 @@ void PageCapes() {
         Gap();
         tab = s.window ? s.tab : 0;
         if (tab == 0) DrawCapes();
-        else s.wheelReady = false;
+        else { s.wheelReady = false; s.points.button = -1; }
     }
     if (tab > 0) {
         if (g.beginChild("tab", ImVec2{}, 1, 0)) kPages[tab].render();
@@ -2414,6 +2901,12 @@ bool LoadApi(FindExport find) {
     get(g.available, "igGetContentRegionAvail");
     get(g.textSize, "igCalcTextSize");
     get(g.frameHeight, "igGetFrameHeight");
+    get(g.mousePos, "igGetMousePos");
+    get(g.itemClicked, "igIsItemClicked");
+    get(g.mouseDown, "igIsMouseDown_Nil");
+    get(g.mouseReleased, "igIsMouseReleased_Nil");
+    get(g.line, "ImDrawList_AddLine");
+    get(g.disc, "ImDrawList_AddCircleFilled");
     bool wide = true;
     const auto need = [&](auto& fn, const char* name) { wide &= get(fn, name); };
     need(g.begin, "igBegin");
@@ -2555,6 +3048,7 @@ bool Poll(Config& out) {
 
 void Closed() {
     std::lock_guard lk(g_mx);
+    if (s.points.open) ClosePoints();
     s.window = false;
     s.wheelReady = false;
     s.held = -1;

@@ -111,7 +111,7 @@ struct Pieces {
     std::vector<RE::NiPointer<RE::BSTriShape>> all, worn;
     std::vector<const RE::TESModelTextureSwap*> swaps;
     std::vector<RE::BGSTextureSet*> skins;
-    std::vector<bool> mannequin;
+    std::vector<bool> mannequin, bareSkin;
 };
 
 bool Anatomy(std::string_view name) {
@@ -146,6 +146,7 @@ void Add(Pieces& to, const Part& part, RE::BGSTextureSet* skin, bool body, bool 
         to.swaps.push_back(part.file);
         to.skins.push_back(mannequin ? nullptr : skin);
         to.mannequin.push_back(mannequin);
+        to.bareSkin.push_back(bare);
         if (body && !mannequin) to.worn.push_back(std::move(s));
     }
 }
@@ -264,7 +265,7 @@ std::string Read(std::uint32_t capeId, bool builtIn, std::uint32_t armourId, boo
                 auto& look = armour->looks.back();
                 look = {};
                 look.mannequin = true;
-            }
+            } else if (load.bareSkin[i]) armour->looks.back().pickable = false;
         }
         auto bake = shell::ReadPreviewShell(load.all, load.worn, body, w->axis, *armour);
         out.finish = [bake = std::move(bake), armour] { bake(*armour); };

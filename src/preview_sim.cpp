@@ -62,11 +62,14 @@ void Stage::options(const Options& o) {
         opt_.fit = {};
         opt_.tuckUnder = false;
         opt_.params.hideCapeAtNeck = false;
-    } else opt_.fit.clean();
+    } else {
+        opt_.fit.clean();
+        opt_.fit.resolvePoints();
+    }
 }
 
 bool Stage::prepareCut() {
-    if (cutTried_ || !armour_ || !armour_->surface || opt_.mode == 2 ||
+    if (opt_.placing || cutTried_ || !armour_ || !armour_->surface || opt_.mode == 2 ||
         !(opt_.mark || (opt_.shell && (opt_.hide || opt_.hideCape || opt_.hideCollar || opt_.tuckUnder)))) return false;
     cutTried_ = true;
     const auto& points = armour_->surface->points;
@@ -100,7 +103,7 @@ bool Stage::load(const Figure& figure, std::shared_ptr<const Cape> cape, std::sh
     cutTried_ = cutReady_ = false;
     prepareCut();
     still();
-    return rebuild(why);
+    return opt_.placing || rebuild(why);
 }
 
 bool Stage::set(const Options& o, std::string& why) {
@@ -108,7 +111,8 @@ bool Stage::set(const Options& o, std::string& why) {
     options(o);
     if (prepareCut()) still();
     if (cutReady_ && (old.hide != opt_.hide || old.mark != opt_.mark)) armour_->draw.cutter = {};
-    const bool shape = old.fit != opt_.fit || old.mode != opt_.mode || old.shell != opt_.shell ||
+    if (opt_.placing) return true;
+    const bool shape = !mesh_ || old.placing || old.fit != opt_.fit || old.mode != opt_.mode || old.shell != opt_.shell ||
                        old.tuckUnder != opt_.tuckUnder || old.hideCape != opt_.hideCape || old.hideCollar != opt_.hideCollar ||
                        old.meshSubdivide != opt_.meshSubdivide ||
                        old.params.shoulderClampHeight != opt_.params.shoulderClampHeight;
@@ -148,6 +152,21 @@ void Stage::still() {
             base_.push_back(std::uint32_t(s->verts.size() / 8));
             for (std::size_t i = 0; i < n; ++i) PutArmour(s->verts, u, i, place, spare.empty() ? V3{} : spare[i], body[b] ? &pelvis : nullptr);
         }
+        for (std::size_t p = 0; p < d.pieces.size() && p < armour_->look.size(); ++p) {
+            const auto& q = d.pieces[p];
+            const auto look = armour_->look[p];
+            if (look >= s->looks.size() || !s->looks[look].pickable || s->looks[look].mannequin || q.buffer >= base_.size()) continue;
+            const auto& ids = cutReady_ ? q.whole : q.source;
+            const auto& u = d.buffers[q.buffer];
+            const auto n = cutReady_ ? u.tailAt : u.source;
+            const auto first = std::uint32_t(s->armourIndices.size());
+            for (std::size_t t = 0; t + 2 < ids.size(); t += 3) {
+                if (ids[t] >= n || ids[t+1] >= n || ids[t+2] >= n) continue;
+                for (int k = 0; k < 3; ++k) s->armourIndices.push_back(base_[q.buffer] + ids[t+k]);
+            }
+            const auto count = std::uint32_t(s->armourIndices.size()) - first;
+            if (count) s->armourBatches.push_back({look, first, count, false});
+        }
     }
     const auto first = std::uint32_t(s->looks.size());
     s->looks.insert(s->looks.end(), cape_->looks.begin(), cape_->looks.end());
@@ -164,6 +183,7 @@ bool Stage::rebuild(std::string& why) {
     uv_.clear();
     const bool seat = opt_.mode == 0 && opt_.tuckUnder && !opt_.fit.showCollar();
     const bool own = opt_.mode == 0 && (opt_.fit.transforms() || seat);
+    PointWarp warp;
     float hem = 0;
     tuck_.clear();
     if (seat) tuck_.resize(cape_->shapes.size());
@@ -191,11 +211,15 @@ bool Stage::rebuild(std::string& why) {
             for (const auto& p:s.pos) heights[ci].push_back(p.z);
         }
         M34 back{};
-        if (!ci && own) hem = Fitting::hemZ(s.pos);
+        if (!ci && own) {
+            hem = Fitting::hemZ(s.pos);
+            const auto& f = opt_.fit;
+            if (f.points.enabled) warp.build(f.points, s.pos, f.collarStart(), f.showCollar(), f.showCape());
+        }
         if (own && invertAffine(c.skinToRef, back)) {
             if (ci < tuck_.size()) tuck_[ci].reserve(s.pos.size());
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
-                const V3 to = opt_.fit.at(s.pos[i], hem);
+                const V3 to = opt_.fit.points.enabled ? warp.at(s.pos[i]) : opt_.fit.at(s.pos[i], hem);
                 if (ci < tuck_.size()) tuck_[ci].push_back(TuckPoint::from(opt_.fit,s.pos[i],to));
                 s.skinPos[i] += back.vec(to - s.pos[i]);
                 s.pos[i] = to;
@@ -251,7 +275,7 @@ bool Stage::rebuild(std::string& why) {
     if (!front.hood.empty() || !front.cowl.empty())
         for (std::size_t v = 0; v < front.pos.size(); ++v)
             if ((front.hood.empty() || front.hood[v] <= .02f) && (front.cowl.empty() || front.cowl[v] <= .02f)) chest.push_back(front.pos[v]);
-    wrapped_ = !sheetMode_ || wrapsChest(chest.empty() ? front.pos : chest);
+    wrapped_ = !sheetMode_ || (!opt_.fit.points.enabled && wrapsChest(chest.empty() ? front.pos : chest));
     buildMs = Since(t0);
     if (opt_.mode == 2) return true;
     if (!sheetMode_) sim_.reset(ref_);
@@ -295,7 +319,7 @@ void Stage::solve(float dt) {
     in_.shell = armour_ && opt_.shell ? armour_->shell : nullptr;
     in_.hasShell = in_.shell != nullptr;
     const bool covered=opt_.tuckUnder && !opt_.fit.showCollar();
-    in_.manualFit = covered || plain || cape_->sculpted;
+    in_.manualFit = covered || plain || cape_->sculpted || opt_.fit.points.enabled;
     in_.tuckSides = plain ? 0 : covered ? 6u : cape_->tuckSides;
     auto p = opt_.params;
     p.hideClippingArmor = false;
@@ -323,11 +347,11 @@ void Stage::solve(float dt) {
     M34 toSkin{};
     if (first.onTorso && invertAffine(first.skinToRef, toSkin)) {
         c.refToSkin = toSkin;
-        c.fitCollar = sheetMode_ && !wrapped_ && (!in_.manualFit || cape_->refit);
+        c.fitCollar = sheetMode_ && !wrapped_ && !opt_.fit.points.enabled && (!in_.manualFit || cape_->refit);
     }
     if (in_.hasShell && first.onTorso) {
         const auto& at = shape_[0].skinPos;
-        const MaskPose draw{weights_, (cape_->sculpted && !c.fitCollar) || wrapped_ ? &at : nullptr, p.faceContacts, neck, false, nullptr, wrapped_, nullptr, nullptr, &at};
+        const MaskPose draw{weights_, (cape_->sculpted && !c.fitCollar) || opt_.fit.points.enabled || wrapped_ ? &at : nullptr, p.faceContacts, neck, false, nullptr, wrapped_, nullptr, nullptr, &at};
         c.solve(*mesh_, in_, p, dt, st, &draw);
     } else c.solve(*mesh_, in_, p, dt, st);
     if (sheetMode_) c.restGear(in_, p, st);
@@ -335,12 +359,13 @@ void Stage::solve(float dt) {
 
 void Stage::write(Frame& out) {
     out.still = still_;
+    out.placementOnly = opt_.placing;
     out.live.clear();
     out.indices.clear();
     out.batches.clear();
     out.cutTriangles = out.throughTriangles = 0;
     out.hasNeckHole = (cape_ && cape_->hasNeckHole) || (mesh_ && mesh_->hasNeckHole);
-    if (!mesh_ || !still_) return;
+    if (opt_.placing || !mesh_ || !still_) return;
     const auto stillCount = std::uint32_t(still_->verts.size() / 8);
     const auto capeLook = std::uint32_t(still_->looks.size() - cape_->looks.size());
     const auto batch = [&](std::uint32_t look, std::uint32_t first, bool red) {
@@ -359,7 +384,7 @@ void Stage::write(Frame& out) {
     const auto& shift = contact_.drawShift;
     const auto& turn = contact_.drawTurn;
     const bool carry = moves && shape_.size() > 1 && !shift.empty() && layers_.build(*mesh_, cape_->shapes[0].skinToRef, shift);
-    if (carry && sheetMode_ && !wrapped_ && (!cape_->sculpted || cape_->refit)) layers_.addFit(*mesh_, points_);
+    if (carry && sheetMode_ && !wrapped_ && !opt_.fit.points.enabled && (!cape_->sculpted || cape_->refit)) layers_.addFit(*mesh_, points_);
     drawn_.clear();
     M34 toRef{};
     invertAffine(ref_, toRef);
@@ -378,7 +403,7 @@ void Stage::write(Frame& out) {
             const bool pinned = bind[i].freeWeight <= 0;
             if (!moves) { at = s.pos[i]; nr = bind[i].restNormal; }
             else if (si == 0) {
-                if (pinned && wrapped_ && opt_.mode == 0) at = map.point(s.skinPos[i]);
+                if (pinned && (wrapped_ || opt_.fit.points.enabled) && opt_.mode == 0) at = map.point(s.skinPos[i]);
                 if (shift.size() == n) at += map.vec(shift[i]);
                 if (pinned) nr = bind[i].restNormal;
                 else if (turn.size() == n) nr = turn[i].apply(nr);

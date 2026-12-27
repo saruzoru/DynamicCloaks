@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 #pragma once
 
-#include "preview_sim.h"
+#include "preview_pick.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -12,12 +12,6 @@
 #include <string>
 
 namespace dc::preview {
-struct View {
-    float yaw = 3.4906585f;
-    float pitch = 0.08f;
-    float distance = 1.0f;
-};
-
 class Painter {
 public:
     using CompileFn = decltype(&::D3DCompile);

@@ -43,6 +43,21 @@ Choose **Save** with **for this combo** to keep the fit and placement.
 
 **Hide collar clipping** hides only the cloth that crosses the armour. Enable **Follow the shape of the armour** for clipping.
 
+### Fit with points
+
+Select a cape and armour, then choose **Fit with points**. Turn off **Force global** when prompted.
+
+- **Inner collar**. Place at least four points around the neck in order.
+- **Outer collar**. Place at least four points around the first loop, following the shoulders.
+- **Cape edge**. Place at least three points across the upper back, starting at either shoulder.
+
+Each group holds up to 16 points. The collar loops close automatically. Drag a point to move it.
+Turn off **Show collar** to fit just the cape edge. Turn off **Show cape** to fit just the collar.
+Choose **Preview fit**, then **Save** for this combo. Incomplete point fits use the sliders.
+Turn off **Use points** to return to the sliders without losing your points.
+
+### Curves
+
 The top and bottom curves are experimental. Positive values bring the edges forward. Negative values bend them back.
 
 ## License

@@ -1923,6 +1923,9 @@ void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,co
     const bool seat = inst.tuckUnder && !inst.fit.showCollar();
     if (inputs.empty() || refOf.size()!=inputs.size() || (!inst.fit.transforms() && !seat)) return;
     const float hem = dc::Fitting::hemZ(inputs.front().pos);
+    dc::PointWarp warp;
+    if (inst.fit.points.enabled)
+        warp.build(inst.fit.points, inputs.front().pos, inst.fit.collarStart(), inst.fit.showCollar(), inst.fit.showCape());
     for (std::size_t si=0;si<inputs.size();++si) {
         auto& mesh=inputs[si];
         dc::M34 back{};
@@ -1930,7 +1933,7 @@ void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,co
             auto* points=seat && si<inst.shapes.size() && inst.shapes[si] ? &inst.shapes[si]->tuckPoints : nullptr;
             if (points) { points->clear(); points->reserve(mesh.pos.size()); }
             for (std::size_t v=0;v<mesh.pos.size();++v) {
-                const auto to=inst.fit.at(mesh.pos[v],hem);
+                const auto to=inst.fit.points.enabled ? warp.at(mesh.pos[v]) : inst.fit.at(mesh.pos[v],hem);
                 if (points) points->push_back(dc::TuckPoint::from(inst.fit,mesh.pos[v],to));
                 mesh.skinPos[v]+=back.vec(to-mesh.pos[v]);
                 mesh.pos[v]=to;
@@ -1940,7 +1943,11 @@ void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,co
         if (si<inst.manualSkin.size() && !inst.manualSkin[si].empty()) inst.manualSkin[si]=mesh.skinPos;
         inst.fittedSkin.push_back(mesh.skinPos);
     }
-    spdlog::info("'{}': own fitting applied to {} shape(s)",inst.label,inputs.size());
+    if (inst.fit.points.enabled) {
+        inst.manualSkin = std::move(inst.fittedSkin);
+        inst.refitSculpt = false;
+    }
+    spdlog::info("'{}': {} fitting applied to {} shape(s)",inst.label,inst.fit.points.enabled ? "point" : "own",inputs.size());
 }
 
 struct Wearer {
@@ -2604,7 +2611,10 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
     inst->hide = group.set.hide;
     inst->hideCape = group.set.hideCape;
     inst->tuckUnder = !inst->noFit && group.set.tuckUnder;
-    if (!inst->noFit) inst->fit = group.set.fit;
+    if (!inst->noFit) {
+        inst->fit = group.set.fit;
+        inst->fit.resolvePoints();
+    }
     inst->fur = detect::IsFurCloak(group, cfg);
     if (inst->fur) {
         spdlog::info("'{}': fur cloak, hangs heavier than a cape (fFurWeight {:.2f})", group.label, inst->setup.sim.furWeight);

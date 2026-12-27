@@ -46,7 +46,7 @@ bool Equal(const dc::SimParams& a, const dc::SimParams& b) {
 bool Equal(const dc::preview::Options& a, const dc::preview::Options& b) {
     return a.mode == b.mode && a.hide == b.hide && a.hideCape == b.hideCape && a.hideCollar == b.hideCollar &&
            a.tuckUnder == b.tuckUnder &&
-           a.shell == b.shell && a.fit == b.fit && a.running == b.running && a.mark == b.mark && Equal(a.params, b.params);
+           a.shell == b.shell && a.meshSubdivide == b.meshSubdivide && a.placing == b.placing && a.fit == b.fit && a.running == b.running && a.mark == b.mark && Equal(a.params, b.params);
 }
 
 void Run() {
@@ -63,7 +63,7 @@ void Run() {
         {
             std::unique_lock lk(r.m);
             const auto live = [&] { return have && mine == r.ticket && Clock::now() - r.asked < kIdle; };
-            r.cv.wait(lk, [&] { return r.next || r.closed || (live() && (r.options.mode != 2 || seen != r.change)); });
+            r.cv.wait(lk, [&] { return r.next || r.closed || (live() && ((r.state != State::Failed && !r.options.placing && r.options.mode != 2) || seen != r.change)); });
             if (r.closed) {
                 r.closed = false;
                 have = false;
@@ -89,7 +89,7 @@ void Run() {
             ok = stage.set(options, why);
             wait = ok;
         } else wait = true;
-        if (ok && wait) {
+        if (ok && wait && !options.placing) {
             const auto now = Clock::now();
             if (now - due > std::chrono::milliseconds(100)) due = now;
             else if (now < due) std::this_thread::sleep_until(due);

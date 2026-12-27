@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 #include "pch.h"
 #include "config.h"
+#include "point_text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -92,13 +93,15 @@ bool ParseHide(const std::string& word, HideMode& hide) {
     return false;
 }
 
-dc::Fitting ParseFitting(const std::string& text) {
+dc::Fitting ParseFitting(const std::string& text, bool paired = false) {
+    dc::PointReader points;
     dc::Fitting fit;
     std::stringstream in(Lower(text));
     std::string part;
     while (in >> part) {
         const auto eq = part.find('=');
         if (eq == std::string::npos) continue;
+        if (paired && points.consume(std::string_view(part).substr(0,eq), std::string_view(part).substr(eq+1))) continue;
         float val = 0.f;
         const auto res = std::from_chars(part.data() + eq + 1, part.data() + part.size(), val);
         if (res.ec != std::errc{}) continue;
@@ -117,6 +120,7 @@ dc::Fitting ParseFitting(const std::string& text) {
             else if (key == "neckboth") { fit.v[dc::Fitting::NeckBothX] = val; fit.v[dc::Fitting::NeckBothY] = val; }
         }
     }
+    if (paired && points.valid) fit.points = std::move(points.fit);
     fit.clean();
     return fit;
 }
@@ -126,6 +130,7 @@ std::string FittingText(const dc::Fitting& fit) {
     for (int i = 0; i < dc::Fitting::Count; ++i)
         if (fit.v[i] != dc::Fitting::kValues[i].def)
             out += std::format("{}{}={:.4g}", out.empty() ? "" : " ", dc::Fitting::kValues[i].key, fit.v[i]);
+    dc::appendPoints(out, fit.points);
     return out.empty() ? "as made" : out;
 }
 
@@ -281,7 +286,7 @@ bool ParseSetup(const std::vector<std::string>& parts, std::size_t from, Setup& 
     const auto cape = tail.size() > 1 ? Lower(tail[1]) : "off";
     const auto shoulder = tail.size() > 2 ? Lower(tail[2]) : "over";
     if ((cape != "on" && cape != "off") || (shoulder != "over" && shoulder != "under")) return false;
-    set.fit = ParseFitting(tail[0]);
+    set.fit = ParseFitting(tail[0], from == 2 && Lower(parts[0]) != "any" && Lower(parts[1]) != "any");
     set.hideCape = cape == "on";
     set.tuckUnder = shoulder == "under";
     if (tail.size() > 3 && !tail[3].empty()) {
@@ -383,7 +388,9 @@ dc::SimParams EffectiveSim(const Config& c, const Setup& s) {
     return p;
 }
 
-void SetCombo(Config& c, const std::string& cape, const std::string& armour, const Setup& set) {
+void SetCombo(Config& c, const std::string& cape, const std::string& armour, const Setup& value) {
+    Setup set = value;
+    if (cape.empty() || armour.empty()) set.fit.points = {};
     if (cape.empty() && armour.empty()) {
         c.all = set;
         SyncGlobal(c);

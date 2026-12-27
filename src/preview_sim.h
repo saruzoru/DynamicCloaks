@@ -24,6 +24,7 @@ struct Look {
     bool twoSided = true;
     bool skin = false;
     float tint[3]{};
+    bool pickable = true;
     bool mannequin = false;
 };
 
@@ -69,6 +70,7 @@ struct Options {
     Fitting fit;
     int meshSubdivide = 0;
     bool running = false;
+    bool placing = false;
     bool mark = false;
 };
 
@@ -78,10 +80,13 @@ struct Batch {
 };
 
 struct Still {
+    std::vector<std::uint32_t> armourIndices;
+    std::vector<Batch> armourBatches;
     std::vector<float> verts;
     std::vector<Look> looks;
 };
 struct Frame {
+    bool placementOnly = false;
     std::shared_ptr<const Still> still;
     std::vector<float> live;
     std::vector<std::uint32_t> indices;

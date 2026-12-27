@@ -3,6 +3,7 @@
 #pragma once
 
 #include "math_types.h"
+#include "point_fit.h"
 
 #include <algorithm>
 #include <array>
@@ -49,9 +50,14 @@ struct Fitting {
         return d;
     }();
 
+    PointFit points;
+    void resolvePoints() {
+        if (points.enabled && !PointWarp::valid(points, showCollar(), showCape())) points.enabled = false;
+    }
     bool operator==(const Fitting&) const = default;
     bool any() const { return *this != Fitting{}; }
     bool transforms() const {
+        if (points.enabled) return true;
         for (int i = 0; i < Count; ++i)
             if (i != CollarStart && i != CapeDivide && i != ShowCollar && i != ShowCape &&
                 v[i] != kValues[i].def) return true;
@@ -84,7 +90,7 @@ struct Fitting {
     static constexpr float kFree = 2.f;
     float freeZ() const { return 10.f - std::max(10.f - kFree, 1.1f * std::fabs(v[Back])) + v[Drop]; }
 
-    float lineShift() const { return freeZ() - kFree; }
+    float lineShift() const { return points.enabled ? 0.f : freeZ() - kFree; }
 
     static float ease(float a, float b, float x) {
         const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);

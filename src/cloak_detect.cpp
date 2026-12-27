@@ -478,8 +478,20 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         if (set.closeCapeHoles) h ^= 0x970030E13A85ACD1ull;
         if (set.meshSubdivide > 0) h ^= (0x6B43A9E21F05D78Bull * std::uint64_t(std::clamp(set.meshSubdivide, 0, 3)));
         if (set.sim.hideCapeAtNeck) h ^= 0xDD17A54D0254DFCCull;
-        if (set.mode == CapeMode::Full && set.fit.any())
-            for (const float v : set.fit.v) h = (h ^ std::bit_cast<std::uint32_t>(v)) * 1099511628211ull + 1;
+        if (set.mode == CapeMode::Full && set.fit.any()) {
+            const auto mix = [&](std::uint32_t v) { h = (h ^ v) * 1099511628211ull + 1; };
+            for (const float v : set.fit.v) mix(std::bit_cast<std::uint32_t>(v));
+            if (set.fit.points.enabled) {
+                for (const auto& group : set.fit.points.groups) {
+                    mix(std::uint32_t(group.size()));
+                    for (const auto& p : group) {
+                        mix(std::bit_cast<std::uint32_t>(p.x));
+                        mix(std::bit_cast<std::uint32_t>(p.y));
+                        mix(std::bit_cast<std::uint32_t>(p.z));
+                    }
+                }
+            }
+        }
         return h;
     };
 

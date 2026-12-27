@@ -19,7 +19,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "1.26.0";
+constexpr const char* kVersion = "1.27.0";
 
 using Clock = std::chrono::steady_clock;
 
@@ -97,8 +97,9 @@ void StepActorCloaks(ActorEntry& ae) {
     dc::CapeLayer layer{ae.innerPoints};
     dc::layers::step(ae.cloaks,ae.jobParams.faceContacts,[&](auto& cloak,bool record,bool cover) {
         auto* c=&cloak;
-        ae.jobIn.manualFit = !c->manualSkin.empty();
-        ae.jobIn.tuckSides = c->tuckSides;
+        const bool covered = c->tuckUnder && !c->fit.showCollar();
+        ae.jobIn.manualFit = covered || !c->manualSkin.empty();
+        ae.jobIn.tuckSides = covered ? 6u : c->tuckSides;
         ae.jobIn.bindAlign = c->refAlign;
         ae.jobIn.hasBindAlign = true;
         ae.jobIn.boneMats = c->boneMats.empty() ? nullptr : c->boneMats.data();
@@ -1142,7 +1143,7 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
 }
 
 SKSEPluginInfo(
-    .Version = {1, 26, 0, 0},
+    .Version = {1, 27, 0, 0},
     .Name = "DynamicCloaks",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

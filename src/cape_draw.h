@@ -16,6 +16,36 @@ struct CapeDraw {
     std::vector<std::vector<U32>> from;
     std::vector<Cutter::Tail> tail;
 
+    bool split() const { return !distance.empty(); }
+    bool setParts(const std::vector<float>& z,float start,bool showCape,bool showCollar) {
+        if (!vertexCapacity || !std::isfinite(start)) return false;
+        distance.clear();
+        if (!showCape || !showCollar) {
+            if (z.size()!=base) return false;
+            keepLine=showCape;
+            distance.reserve(vertexCapacity);
+            for (U32 i=0;i<count;++i) {
+                const U32 v=primary(i);
+                if (v>=z.size() || !std::isfinite(z[v])) { distance.clear(); return false; }
+                distance.push_back(showCape ? start-z[v] : showCollar ? z[v]-start : -1.f);
+            }
+        }
+        return frame(nullptr);
+    }
+    bool visible(const std::vector<V3>& posed,std::vector<V3>& verts,std::vector<U32>& ids) const {
+        ids.clear();
+        if (posed.size()!=count) return false;
+        verts=posed;
+        verts.reserve(count+tail.size());
+        for (const auto& x:tail) {
+            if (x.a>=verts.size() || x.b>=verts.size()) return false;
+            verts.push_back(verts[x.a]+(verts[x.b]-verts[x.a])*x.t);
+        }
+        for (std::size_t p=0;p<draw.size();++p)
+            ids.insert(ids.end(),draw[p].begin(),draw[p].begin()+3*from[p].size());
+        return !ids.empty();
+    }
+
     bool build(Layout l,U32 n,const Lists& ids,U32 primaryCount,const std::vector<U32>& primaryTris,
                const std::vector<U32>& links={}) {
         *this=CapeDraw{};
@@ -93,7 +123,7 @@ struct CapeDraw {
         return false;
     }
     bool frame(std::nullptr_t,const Keys& neck={},const Keys& bridges={}) {
-        return vertexCapacity && write({},{},{},neck,bridges);
+        return vertexCapacity && (write({},{},{},neck,bridges) || (split() && write({},{},{},neck,bridges,false)));
     }
 
     bool pack(std::vector<U8>& bytes) const {
@@ -116,6 +146,61 @@ private:
     std::vector<std::vector<Face>> bind;
     std::vector<U32> extra,first,next;
     std::vector<std::array<U32,2>> remap;
+    std::vector<float> distance;
+    bool keepLine=false;
+    std::unordered_map<U32,U32> seam;
+    std::vector<U16> clipped;
+    std::vector<U32> kept;
+
+    bool splitDraw(bool precise) {
+        distance.resize(count);
+        for (const auto& x:tail) distance.push_back(distance[x.a]+(distance[x.b]-distance[x.a])*x.t);
+        seam.clear();
+        const auto atLine=[&](U32 a,U32 b) {
+            if (distance[a]==0.f) return a;
+            if (distance[b]==0.f) return b;
+            const U32 key=(std::min(a,b)<<16)|std::max(a,b);
+            const auto [it,fresh]=seam.try_emplace(key,count+U32(tail.size()));
+            if (fresh) {
+                if (it->second>=vertexCapacity) return kNone;
+                const float t=distance[a]/(distance[a]-distance[b]);
+                tail.push_back({a,b,t});
+            }
+            return it->second;
+        };
+        for (std::size_t p=0;p<draw.size();++p) {
+            auto& ids=draw[p];
+            auto& owners=from[p];
+            clipped.clear();
+            kept.clear();
+            for (std::size_t j=0;j<owners.size();++j) {
+                const U16* q=ids.data()+3*j;
+                const auto emit=[&](U32 a,U32 b,U32 c) {
+                    if (a==b || b==c || c==a) return true;
+                    if (clipped.size()+3>ids.size() || std::max({a,b,c})>=vertexCapacity) return false;
+                    clipped.push_back(U16(a)); clipped.push_back(U16(b)); clipped.push_back(U16(c));
+                    kept.push_back(owners[j]);
+                    return true;
+                };
+                bool inside[3];
+                for (int k=0;k<3;++k) inside[k]=keepLine ? distance[q[k]]>=0.f : distance[q[k]]>0.f;
+                const int n=inside[0]+inside[1]+inside[2];
+                if (n==3) { if (!emit(q[0],q[1],q[2])) return false; continue; }
+                if (!n || !precise) continue;
+                int i=0;
+                while (inside[i]!=(n==1)) ++i;
+                const U32 a=q[i],b=q[(i+1)%3],c=q[(i+2)%3];
+                const U32 e=atLine(a,b),d=atLine(a,c);
+                if (e==kNone || d==kNone) return false;
+                if (n==1) { if (!emit(a,e,d)) return false; }
+                else if (!emit(e,b,c) || !emit(e,c,d)) return false;
+            }
+            std::copy(clipped.begin(),clipped.end(),ids.begin());
+            std::fill(ids.begin()+std::ptrdiff_t(clipped.size()),ids.end(),U16{});
+            owners.swap(kept);
+        }
+        return true;
+    }
 
     static bool valid(const Layout& l) {
         const U32 pos=l.w ? 16u : 12u;
@@ -181,7 +266,7 @@ private:
         return id;
     }
     bool write(const std::vector<U8>& changed,const std::vector<U32>& tris,const std::vector<Cutter::Tail>& points,
-               const Keys& neck,const Keys& bridges) {
+               const Keys& neck,const Keys& bridges,bool precise=true) {
         tail.clear();
         for (std::size_t p=0;p<source.size();++p) {
             auto& out=draw[p];
@@ -212,7 +297,7 @@ private:
             }
             std::fill(out.begin()+std::ptrdiff_t(used),out.end(),U16(0));
         }
-        return true;
+        return !split() || splitDraw(precise);
     }
 };
 }

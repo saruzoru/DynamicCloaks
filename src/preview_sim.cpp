@@ -162,8 +162,16 @@ bool Stage::rebuild(std::string& why) {
     if (cutReady_) armour_->draw.cutter={};
     shape_.clear();
     uv_.clear();
-    const bool own = opt_.mode == 0 && opt_.fit.transforms();
+    const bool wrap = opt_.mode == 0 && opt_.fit.wrapAround();
+    const bool seat = opt_.mode == 0 && opt_.tuckUnder && !opt_.fit.showCollar() && !wrap;
+    const bool own = opt_.mode == 0 && (opt_.fit.transforms() || wrap || seat);
+    float hem = 0;
+    DrapeProfile profile;
+    drape_.clear();
+    if (wrap || seat) drape_.resize(cape_->shapes.size());
     std::vector<float> collarZ;
+    const bool split=opt_.fit.hidesPart();
+    std::vector<std::vector<float>> heights(split ? cape_->shapes.size() : 0);
     for (std::size_t ci = 0; ci < cape_->shapes.size(); ++ci) {
         const auto& c = cape_->shapes[ci];
         auto s = c.in;
@@ -180,10 +188,20 @@ bool Stage::rebuild(std::string& why) {
             collarZ.reserve(s.pos.size());
             for (const auto& p:s.pos) collarZ.push_back(p.z);
         }
+        if (split) {
+            heights[ci].reserve(s.pos.size());
+            for (const auto& p:s.pos) heights[ci].push_back(p.z);
+        }
         M34 back{};
+        if (!ci && own) {
+            hem = Fitting::hemZ(s.pos);
+            if (wrap && !profile.build(opt_.fit, s.pos)) drape_.clear();
+        }
         if (own && invertAffine(c.skinToRef, back)) {
+            if (ci < drape_.size()) drape_[ci].reserve(s.pos.size());
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
-                const V3 to = opt_.fit.at(s.pos[i]);
+                const V3 to = opt_.fit.at(s.pos[i], hem);
+                if (ci < drape_.size()) drape_[ci].push_back(seat ? DrapePoint::tucked(opt_.fit,s.pos[i],to) : profile.point(opt_.fit, s.pos[i], to));
                 s.skinPos[i] += back.vec(to - s.pos[i]);
                 s.pos[i] = to;
             }
@@ -208,19 +226,27 @@ bool Stage::rebuild(std::string& why) {
     boneMats_.assign(bones, {});
     const auto& front = shape_[0];
     capeDraw_.clear();
-    if (cutReady_ && (opt_.hideCape || opt_.hideCollar || opt_.tuckUnder) && opt_.shell && opt_.mode != 2 &&
-        capeCut_.build(front.pos,front.indices,std::move(collarZ),opt_.fit.collarStart())) {
+    dynamicCut_=cutReady_ && (opt_.hideCape || opt_.hideCollar || opt_.tuckUnder) && opt_.shell && opt_.mode != 2 &&
+        capeCut_.build(front.pos,front.indices,std::move(collarZ),opt_.fit.collarStart());
+    if (dynamicCut_ || split) {
         capeDraw_.resize(shape_.size());
+        linkedDraw_.assign(shape_.size(),false);
         for (size_t i=0;i<shape_.size();++i) {
             auto& shape=shape_[i];
             std::vector<FurLink> fur;
-            if (i && (!cape_->fur || !MatchFurShell(front,shape,fur))) continue;
+            const bool linked=!i || (cape_->fur && MatchFurShell(front,shape,fur));
+            if (!linked && !split) continue;
+            linkedDraw_[i]=linked;
             std::vector<std::uint32_t> links;
             for (const auto& x:fur) links.push_back(x.primary);
             cut::CapeDraw::Lists ids(1);
             ids[0].assign(shape.indices.begin(),shape.indices.end());
-            if (!capeDraw_[i].build(cut::Layout{12},std::uint32_t(shape.pos.size()),ids,
-                                    std::uint32_t(front.pos.size()),front.indices,links)) {
+            const auto& primary=linked ? front : shape;
+            auto& layer=capeDraw_[i];
+            if (!layer.build(cut::Layout{12},std::uint32_t(shape.pos.size()),ids,
+                             std::uint32_t(primary.pos.size()),primary.indices,links) ||
+                (split && !layer.setParts(heights[linked ? 0 : i],opt_.fit.collarStart(),opt_.fit.showCape(),opt_.fit.showCollar()))) {
+                if (split) { why="the cape cannot be split at the collar"; mesh_.reset(); return false; }
                 capeDraw_.clear();
                 break;
             }
@@ -273,8 +299,9 @@ void Stage::solve(float dt) {
     in_.armour = armour_ && !plain && opt_.shell ? armour_->surface : nullptr;
     in_.shell = armour_ && opt_.shell ? armour_->shell : nullptr;
     in_.hasShell = in_.shell != nullptr;
-    in_.manualFit = plain || cape_->sculpted;
-    in_.tuckSides = plain ? 0 : cape_->tuckSides;
+    const bool covered=opt_.tuckUnder && !opt_.fit.showCollar();
+    in_.manualFit = covered || plain || cape_->sculpted;
+    in_.tuckSides = plain ? 0 : covered ? 6u : cape_->tuckSides;
     auto p = opt_.params;
     p.hideClippingArmor = false;
     if (plain) p.avoidShoulderSpikes = false;
@@ -365,18 +392,29 @@ void Stage::write(Frame& out) {
                 nr = bind[i].restNormal;
                 if (carry) at += layers_.pinned(*mesh_, bind[i]);
             } else if (carry) at += layers_.at(*mesh_, bind[i]);
+            if (si < drape_.size() && i < drape_[si].size()) {
+                drape_[si][i].apply(at);
+                drape_[si][i].rotate(nr);
+            }
             if (!finite(at)) at = s.pos[i];
             if (si == 0) drawn_.push_back(at);
             Put(out.live, at, unitOr(nr, {0, -1, 0}), 2 * i + 1 < uv.size() ? uv[2 * i] : 0, 2 * i + 1 < uv.size() ? uv[2 * i + 1] : 0);
         }
         if (!si && !capeDraw_.empty()) {
-            auto& d=armour_->draw;
-            const auto& arm=d.pose(armour_->mats,toRef);
-            clipped=capeCut_.solve(drawn_,arm,d.mesh.tris,opt_.tuckUnder,armour_->surface->padSides(),opt_.hideCape);
-            if (clipped) for (auto& layer:capeDraw_) if (layer.vertexCapacity && !layer.frame(&capeCut_,neck)) {
-                clipped=false;
-                if (!opt_.tuckUnder) capeCut_.protect.clear();
-                break;
+            if (dynamicCut_) {
+                auto& d=armour_->draw;
+                const auto& arm=d.pose(armour_->mats,toRef);
+                clipped=capeCut_.solve(drawn_,arm,d.mesh.tris,opt_.tuckUnder,armour_->surface->padSides(),opt_.hideCape);
+            }
+            if (clipped) for (size_t k=0;k<capeDraw_.size();++k) {
+                if (linkedDraw_[k] && !capeDraw_[k].frame(&capeCut_,neck)) {
+                    clipped=false;
+                    if (!opt_.tuckUnder) capeCut_.protect.clear();
+                    break;
+                }
+            }
+            if (!clipped && opt_.fit.hidesPart()) {
+                for (size_t k=0;k<capeDraw_.size();++k) if (linkedDraw_[k]) capeDraw_[k].frame(nullptr,neck);
             }
         }
 
@@ -390,7 +428,7 @@ void Stage::write(Frame& out) {
             }
         }
         const auto first = std::uint32_t(out.indices.size());
-        if (clipped && capeDraw_[si].vertexCapacity) {
+        if (!capeDraw_.empty() && ((clipped && linkedDraw_[si]) || capeDraw_[si].split())) {
             const auto& layer=capeDraw_[si];
             for (const auto& x:layer.tail) {
                 const auto a=std::size_t(base-stillCount+x.a)*8,b=std::size_t(base-stillCount+x.b)*8;
@@ -437,11 +475,13 @@ void Stage::write(Frame& out) {
     const bool want = can && (opt_.mark || (opt_.hide != 0 && opt_.shell));
     bool cut = false;
     if (want) {
-        if (capeDraw_.empty()) d.pose(armour_->mats,toRef);
+        if (!dynamicCut_ || capeDraw_.empty()) d.pose(armour_->mats,toRef);
         const auto& ids = !neck.empty() ? visible_ : clipped ? capeCut_.tris : shape_[0].indices;
-        cut = d.trim(clipped ? capeCut_.pos : drawn_, ids,
-                     opt_.hide == 1 ? cut::Hide::Spikes : cut::Hide::All,
-                     capeDraw_.empty() ? nullptr : &capeCut_.protect);
+        const bool split=!capeDraw_.empty() && capeDraw_[0].split();
+        if (!split || capeDraw_[0].visible(drawn_,visiblePos_,visible_))
+            cut = d.trim(split ? visiblePos_ : clipped ? capeCut_.pos : drawn_, split ? visible_ : ids,
+                         opt_.hide == 1 ? cut::Hide::Spikes : cut::Hide::All,
+                         !dynamicCut_ || capeDraw_.empty() ? nullptr : &capeCut_.protect);
     }
     const auto kept = addPieces(!cut, false);
     if (cut) {

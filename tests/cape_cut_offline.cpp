@@ -137,6 +137,30 @@ int main() {
     check(c.solve(parts,other,cover) && layers.frame(&c) && kept(0),"uncovered neck indices restored after armour swap");
     check(!c.solve(parts,{},cover) && layers.frame(nullptr) && layers.from[0].size()==2 &&
           std::equal(partsIds.begin(),partsIds.end(),layers.draw[0].begin()),"original draw restored without armour");
+
+    auto mantle=cloth;
+    mantle[40].y=-12;
+    const auto middle=U32(mantle.size());
+    mantle.insert(mantle.end(),{{-1,-8,16},{1,-8,16},{0,-8,17}});
+    auto mantleTris=tris;
+    mantleTris.insert(mantleTris.end(),{middle,middle+1,middle+2});
+    std::vector<float> mantleZ;
+    for (auto p:mantle) mantleZ.push_back(p.z);
+    CapeDraw draw;
+    const auto count=U32(mantle.size());
+    const auto collarFace=U32(tris.size()/3);
+    const auto centerVisible=[&] {
+        return !draw.from.empty() && std::find(draw.from[0].begin(),draw.from[0].end(),collarFace)!=draw.from[0].end();
+    };
+    check(c.build(mantle,mantleTris) && c.solve(mantle,pad,cover,true) && !c.tail.empty(),
+          "tuck clips shoulder patch with collar present");
+    check(draw.build(Layout{12},count,{std::vector<U16>(mantleTris.begin(),mantleTris.end())},count,mantleTris) &&
+          draw.frame(&c) && centerVisible(),"tuck leaves collar visible between plates");
+    check(draw.setParts(mantleZ,14,true,false) && draw.frame(&c) && !centerVisible() && !draw.tail.empty(),
+          "tuck and hidden collar retain shoulder cut");
+    check(draw.setParts(mantleZ,14,false,true) && draw.frame(&c) && centerVisible() && draw.from[0].size()==1,
+          "only collar left with hanging cloth hidden");
+    check(draw.setParts(mantleZ,14,false,false) && draw.frame(&c) && draw.from[0].empty(),"both parts hidden with tuck");
     std::printf("Cape cut: %s\n",bad ? "FAILED" : "PASS");
     return bad ? 1 : 0;
 }

@@ -9,6 +9,7 @@
 #include "cloth_sim.h"
 #include "face_contact.h"
 #include "fitting.h"
+#include "wrap_drape.h"
 #include "sheet_sim.h"
 #include "torso_shell.h"
 
@@ -115,8 +116,12 @@ private:
     bool cutTried_ = false, cutReady_ = false;
     cut::CapeCut capeCut_;
     std::vector<cut::CapeDraw> capeDraw_;
+    bool dynamicCut_ = false;
+    std::vector<bool> linkedDraw_;
+    std::vector<V3> visiblePos_;
     std::vector<std::uint32_t> visible_;
 
+    std::vector<std::vector<DrapePoint>> drape_;
     std::vector<ShapeMeshInput> shape_;
     std::vector<std::vector<float>> uv_;
     std::vector<BoneSkin4> weights_;

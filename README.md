@@ -31,12 +31,20 @@ Press F1 and choose **Dynamic Cloaks > Cape Studio > Open Cape Studio**.
 Closing the F1 menu closes the studio. Reopen it to continue editing.
 
 Select a cape and armour. Turn off **Force global** to use individual fits.
-Choose **Move and fit > Adjust fitting**. Under **Collar position**, set **Collar start** to the lower edge of the collar.
-Raise it to affect less cloth. X moves the collar sideways, Y moves it forward or back and Z moves it up or down.
-**Neckline height** adjusts the inner edge.
+Choose **Open fitting**. Select **Over armour** or **Tuck under**.
 
-**Hide collar clipping** hides collar cloth that passes through armour. It works independently of **Hide cape**.
-Enable **Follow the shape of the armour** for clipping. Choose **Save** with **for this combo** to keep the fit.
+- **Whole cloak** changes height and position. Raise **Cape start** to make the collar smaller.
+- **Collar** controls the collar or hood. Turn off **Show collar** to hide it. Adjust the inner edge, outer edge or both.
+- **Cape** controls the hanging cloth. **Upper section** sets where the width and curve change from top to bottom.
+
+An asterisk marks differences from Global. When editing Global, it marks changes from the defaults.
+Reset a value, a section or the whole fit. **Reset all** includes shoulder placement. **My fittings** leaves placement unchanged.
+Choose **Save** with **for this combo** to keep the fit and placement.
+
+**Hide collar clipping** hides only the cloth that crosses the armour. Enable **Follow the shape of the armour** for clipping.
+
+**Wrap around** and the top and bottom curves are experimental. Positive curves bring the edges forward.
+The wrap bends the moving cloth around the sides. Arms and weapons can pass through the front edges.
 
 ## License
 

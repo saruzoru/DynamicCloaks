@@ -149,7 +149,8 @@ struct State {
     bool window = false, fitOpen = true, mark = false, run = false, editAll = false;
     int tab = 0;
     int setupTab = 0;
-    bool previewHasNeckHole = false;
+    int fitTab = 0;
+    bool fitExtras[3]{};
     float scale = 1.0f;
     int held = -1;
     char name[48]{};
@@ -387,11 +388,12 @@ void Label(const char* label, std::string_view tip) {
     if (g.nextWidth) g.nextWidth(-FLT_MIN);
 }
 
-void Slide(const char* label, float& value, float lo, float hi, const char* format, std::string_view tip, float scale = 1.0f) {
+void Slide(const char* label, float& value, float lo, float hi, const char* format, std::string_view tip,
+           float scale = 1.0f, const char* id = nullptr) {
     if (g_hide) return;
     Label(label, tip);
     float shown = value * scale;
-    if (g.slider((std::string("##") + label).c_str(), &shown, lo * scale, hi * scale, format, kSliderClamp)) {
+    if (g.slider((std::string("##") + (id ? id : label)).c_str(), &shown, lo * scale, hi * scale, format, kSliderClamp)) {
         if (std::isfinite(shown)) {
             value = std::clamp(shown / scale, lo, hi);
             Changed();
@@ -464,7 +466,7 @@ constexpr const char* kHideCapeNames[2] = {"Off", "To collar"};
 constexpr const char* kHideCapeTips[2] = {"No bottom-up cut. Tuck under still hides shoulder patches.",
                                          "Follow the cape up from the hem. Hide it from the first armour crossing to the collar."};
 constexpr const char* kHideCollar = "Hide collar clipping";
-constexpr const char* kHideCollarTip = "Hides collar cloth where it passes through armour. Set Collar start in Manual fit.";
+constexpr const char* kHideCollarTip = "Hides cloth where the collar clips through armour. To hide the entire collar, turn off Show collar in Manual fit.";
 constexpr const char* kNeedsShape = "Needs \"Follow the shape of the armour\".";
 constexpr const char* kSubdivNames[4] = {"Off", "1x", "2x", "3x"};
 constexpr const char* kSubdivTips[4] = {
@@ -473,9 +475,9 @@ constexpr const char* kSubdivTips[4] = {
     "Subdivide twice (16x triangles). Auto-capped on dense meshes.",
     "Subdivide three times (64x triangles) on very coarse capes. Auto-capped on dense meshes.",
 };
-constexpr const char* kShoulderNames[2] = {"Over shoulder pads", "Tuck under"};
+constexpr const char* kShoulderNames[2] = {"Over armour", "Tuck under"};
 constexpr const char* kShoulderTips[2] = {"Fits the cape over the shoulder pads.",
-                                         "Tucks the cape under the pads and hides patches poking through them."};
+                                         "Tucks the cape under the shoulder pads. Turn on Show collar to bring the cloth back out at the neck."};
 
 void ExperimentalNotice() {
     Colored(kNote, "All features except dynamic cloth physics are experimental.");
@@ -929,7 +931,7 @@ void DrawList(bool armour, ImVec2 size) {
             const bool active = n.set.mode != CapeMode::Off;
             const int cut = n.set.hideCape || Tucked(n.set) ? 1 : n.set.hideCollar && n.set.bodyShell ? 2 : 0;
             Write({x, origin.y + y}, hide - 4, rh, color, active ? hidden[cut][int(n.set.hide)] : "-");
-            const char* shape = n.set.mode != CapeMode::Full ? "-" : n.set.tuckUnder ? "Under" : n.set.fit.any() ? "Own" : "Over";
+            const char* shape = n.set.mode != CapeMode::Full ? "-" : n.set.tuckUnder ? "Under" : "Over";
             Write({x + hide, origin.y + y}, fit - 4, rh, color, shape);
         };
 
@@ -1117,8 +1119,14 @@ void DrawView(ImVec2 size, const Setup& set) {
         const ImVec2 end = at + size;
         g.fill(dl, at, end, Rgb(53, 62, 66), 0, 0);
         std::string say;
-        if (!s.edit.preview) say = "The picture is off. Switch it on on the Advanced page.";
-        else if (!s.cape) { s.previewHasNeckHole = false; say = "Pick a cape on the left."; }
+        if (!s.edit.preview) {
+            g.setPos({at.x + std::max(0.f, (size.x - WidthOf("Enable preview") - Em()) * .5f), at.y + size.y * .45f});
+            if (Button("Enable preview", "Show the selected cape and armour in Cape Studio.")) {
+                s.edit.preview = true;
+                Changed(true);
+            }
+        }
+        else if (!s.cape) say = "Pick a cape on the left.";
         else {
             preview::State state{};
             std::string why;
@@ -1126,7 +1134,6 @@ void DrawView(ImVec2 size, const Setup& set) {
             if (state == preview::State::Failed) say = why;
             else if (!frame) say = "Loading preview...";
             else {
-                s.previewHasNeckHole = frame->hasNeckHole;
                 if (s.turnTo) {
                     constexpr float kTurn = 6.2831853f;
                     const float left = std::remainder(*s.turnTo - s.view.yaw, kTurn);
@@ -1149,14 +1156,16 @@ void DrawView(ImVec2 size, const Setup& set) {
         if (s.editAll) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Global preview");
         else if (s.edit.forceGlobal) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Paused by Force global");
 
-        g.setPos({at.x + m, end.y - RowHeight() - m});
+        const bool twoRows = WidthOf("BackSideFrontRunMark clips") + Em() * 7.5f > size.x - 2 * m;
+        g.setPos({at.x + m, end.y - RowHeight() - m - (twoRows ? RowHeight() + m : 0.f)});
         constexpr float kPi = 3.14159265f;
         if (Button("Back")) s.turnTo = kPi;
         Next();
         if (Button("Side")) s.turnTo = kPi * .5f;
         Next();
         if (Button("Front")) s.turnTo = 0.0f;
-        Next();
+        if (twoRows) g.setPos({at.x + m, end.y - RowHeight() - m});
+        else Next();
         if (Lit("Run", s.run, "Shows how the cape moves when you run.")) s.run = !s.run;
         Next();
         if (Lit("Mark clips", s.mark, "Marks armour poking through the cape in red.")) s.mark = !s.mark;
@@ -1178,37 +1187,109 @@ void DrawView(ImVec2 size, const Setup& set) {
     g.endChild();
 }
 
-struct FitRow { int slot; const char* name; const char* tip; bool share; };
+using Fit = dc::Fitting;
+enum class Part { Whole, Collar, Cape };
+enum class Unit { Cm, Percent, Toggle };
+struct FitRow {
+    Fit::Slot slot;
+    Part part;
+    Unit unit;
+    const char* name;
+    const char* tip;
+    const char* heading = nullptr;
+    bool advanced = false;
+};
+constexpr const char* kParts[] = {"Whole cloak", "Collar", "Cape"};
+constexpr const char* kPartTips[] = {
+    "Adjust both parts and set where the cape begins.",
+    "Show or hide the collar. Adjust its size, position and opening.",
+    "Show or hide the cape. Adjust its height, position and width.",
+};
 constexpr FitRow kFit[] = {
-    {dc::Fitting::CollarHeight, "Neckline height", "Raises or lowers the inner edge at the neck. Use the Z slider under Collar position to move the whole collar.", false},
-    {dc::Fitting::Up, "Cape height", "Moves the whole cape up or down.", false},
-    {dc::Fitting::Back, "Distance from back", "How far the cape stands off the back.", false},
-    {dc::Fitting::Drop, "Where it drops", "Height at which the cape leaves the back and hangs free. Lower: it follows the back for longer.", false},
-    {dc::Fitting::Side, "Left / right", "Moves the whole cape to one side.", false},
-    {dc::Fitting::ShoulderWidth, "Shoulder width", "Wider or narrower at the top.", true},
-    {dc::Fitting::ShoulderHeight, "Shoulder height", "Lifts or lowers the cape on the shoulders.", false},
-    {dc::Fitting::Length, "Length", "Longer or shorter.", true},
-    {dc::Fitting::HemWidth, "Bottom width", "Wider or narrower at the bottom.", true},
+    {Fit::WrapAround, Part::Whole, Unit::Toggle, "Wrap around (experimental)",
+     "Brings the sides of the cape around the arms and leaves the chest open. Works with either shoulder placement."},
+    {Fit::WholeHeight, Part::Whole, Unit::Percent, "Total height %",
+     "Stretches or shortens the whole cloak, including the collar."},
+    {Fit::CollarStart, Part::Whole, Unit::Cm, "Cape start (cm)",
+     "Sets the line where the collar ends and the cape begins. Raise the line for a smaller collar. Lower it for a larger collar."},
+    {Fit::Side, Part::Whole, Unit::Cm, "X  Left / right", "Moves the whole cloak sideways.", "Position (cm)"},
+    {Fit::WholeMoveY, Part::Whole, Unit::Cm, "Y  Back / front", "Moves the whole cloak back or forward."},
+    {Fit::Up, Part::Whole, Unit::Cm, "Z  Down / up", "Moves the whole cloak down or up."},
+
+    {Fit::ShowCollar, Part::Collar, Unit::Toggle, "Show collar",
+     "Shows the collar or hood above Cape start. With Tuck under, it can show between the shoulder pads."},
+    {Fit::CollarScaleZ, Part::Collar, Unit::Percent, "Height %", "Stretches or shortens the collar above the cape."},
+    {Fit::CollarWidth, Part::Collar, Unit::Percent, "Width %", "Widens or narrows the entire collar."},
+    {Fit::NeckMoveX, Part::Collar, Unit::Cm, "X  Left / right", "Moves the collar sideways.", "Position (cm)"},
+    {Fit::NeckMoveY, Part::Collar, Unit::Cm, "Y  Back / front", "Moves the collar back or forward."},
+    {Fit::NeckMoveZ, Part::Collar, Unit::Cm, "Z  Down / up", "Moves the collar down or up."},
+    {Fit::NeckInnerX, Part::Collar, Unit::Cm, "Inner X", "Changes the width of the inner edge around the neck.", "Collar opening (cm)"},
+    {Fit::NeckInnerY, Part::Collar, Unit::Cm, "Inner Y", "Changes the depth of the inner edge, front to back."},
+    {Fit::NeckOuterX, Part::Collar, Unit::Cm, "Outer X", "Changes the width of the outer edge around the neck."},
+    {Fit::NeckOuterY, Part::Collar, Unit::Cm, "Outer Y", "Changes the depth of the outer edge, front to back."},
+    {Fit::NeckBothX, Part::Collar, Unit::Cm, "Both X", "Changes the width of both edges together."},
+    {Fit::NeckBothY, Part::Collar, Unit::Cm, "Both Y", "Changes the depth of both edges together."},
+    {Fit::CollarHeight, Part::Collar, Unit::Cm, "Neckline (cm)", "Raises or lowers the inner edge at the neck.", nullptr, true},
+
+    {Fit::ShowCape, Part::Cape, Unit::Toggle, "Show cape", "Turn off to hide the cloth below Cape start. The collar keeps its own setting."},
+    {Fit::CapeHeight, Part::Cape, Unit::Percent, "Height %", "Stretches or shortens the cape below the collar."},
+    {Fit::CapeMoveX, Part::Cape, Unit::Cm, "X  Left / right", "Moves the cape sideways.", "Position (cm)"},
+    {Fit::CapeMoveY, Part::Cape, Unit::Cm, "Y  Back / front", "Moves the cape back or forward."},
+    {Fit::CapeMoveZ, Part::Cape, Unit::Cm, "Z  Down / up", "Moves the cape down or up."},
+    {Fit::CapeUpperWidth, Part::Cape, Unit::Percent, "Upper width", "Widens or narrows the upper section of the cape.", "Cape width (%)"},
+    {Fit::CapeLowerWidth, Part::Cape, Unit::Percent, "Lower width", "Widens or narrows the lower section of the cape."},
+    {Fit::CapeDivide, Part::Cape, Unit::Percent, "Upper section", "Sets how far the upper section extends from collar to hem. At 50% the widths and curves blend halfway down."},
+    {Fit::CapeUpperCurve, Part::Cape, Unit::Percent, "Top curve", "Positive values curl the upper sides forward. Negative values curl them back. The centre stays in place.", "Curve % (experimental)"},
+    {Fit::CapeLowerCurve, Part::Cape, Unit::Percent, "Bottom curve", "Positive values curl the lower sides forward. Negative values curl them back. The centre stays in place."},
+    {Fit::Back, Part::Cape, Unit::Cm, "Back gap (cm)", "Sets how far the cloth stands off the back.", nullptr, true},
+    {Fit::Drop, Part::Cape, Unit::Cm, "Drop (cm)", "Sets where the cape leaves the back. Lower values keep it against the back for longer.", nullptr, true},
+    {Fit::ShoulderWidth, Part::Cape, Unit::Percent, "Shoulders %", "Scales the original shoulder width before the upper width adjustment.", nullptr, true},
+    {Fit::ShoulderHeight, Part::Cape, Unit::Cm, "Shoulder lift (cm)", "Raises or lowers the cloth at the shoulders.", nullptr, true},
+    {Fit::Length, Part::Cape, Unit::Percent, "Base length %", "Scales the original length before the cape height adjustment.", nullptr, true},
+    {Fit::HemWidth, Part::Cape, Unit::Percent, "Hem width %", "Changes the width at the hem before the lower width adjustment.", nullptr, true},
 };
-constexpr FitRow kCollarFit[] = {
-    {dc::Fitting::CollarStart, "Collar start", "Sets the lower edge of the collar. Raise it to include less cloth when moving, resizing or hiding the collar.", false},
-    {dc::Fitting::NeckMoveX, "X  Left / right", "Moves the whole collar sideways. Positive values move it right.", false},
-    {dc::Fitting::NeckMoveY, "Y  Back / front", "Moves the whole collar back or forward. Positive values move it forward.", false},
-    {dc::Fitting::NeckMoveZ, "Z  Down / up", "Lifts or lowers the whole collar. Positive values lift it.", false},
-};
-constexpr FitRow kNeckFit[] = {
-    {dc::Fitting::NeckInnerX, "Inner X (L/R)", "Widens or narrows the inner collar opening left and right.", false},
-    {dc::Fitting::NeckInnerY, "Inner Y (F/B)", "Expands or shrinks the inner collar opening front and back.", false},
-    {dc::Fitting::NeckOuterX, "Outer X (L/R)", "Widens or narrows the outer edge of the collar ring left and right.", false},
-    {dc::Fitting::NeckOuterY, "Outer Y (F/B)", "Expands or shrinks the outer edge of the collar ring front and back.", false},
-    {dc::Fitting::NeckBothX, "Both X (L/R)", "Widens or narrows the whole collar opening left and right.", false},
-    {dc::Fitting::NeckBothY, "Both Y (F/B)", "Expands or shrinks the whole collar opening front and back.", false},
-};
-static_assert(std::size(kFit) + std::size(kCollarFit) + std::size(kNeckFit) == dc::Fitting::Count);
+static_assert([] {
+    bool seen[Fit::Count]{};
+    for (const auto& row : kFit) {
+        if (seen[row.slot]) return false;
+        seen[row.slot] = true;
+    }
+    return std::size(kFit) == Fit::Count;
+}());
+
+bool PartChanged(Part part, const Fit& fit, const Fit& base, bool advancedOnly = false) {
+    for (const auto& row : kFit)
+        if (row.part == part && (!advancedOnly || row.advanced) && fit.v[row.slot] != base.v[row.slot]) return true;
+    return false;
+}
+
+void ResetPart(Part part, Fit& fit, const Fit& base) {
+    for (const auto& row : kFit)
+        if (row.part == part) fit.v[row.slot] = base.v[row.slot];
+}
+
+std::string FitValueText(const FitRow& row, float value) {
+    if (row.unit == Unit::Toggle) return value >= .5f ? "on" : "off";
+    if (row.unit == Unit::Percent) return std::format("{:.0f}%", value * 100.f);
+    return std::format("{:.1f} cm", value * kCmPerUnit);
+}
+
+std::string Marked(const char* label, bool changed) {
+    return std::string(label) + (changed ? " *" : "");
+}
+
+bool ResetButton(const std::string& id, bool changed, const std::string& tip, const char* label = "Reset") {
+    Only enabled(changed, nullptr);
+    return Button(std::string(label) + "##reset" + id, tip);
+}
 
 void MyFittings(const std::string& cape, const std::string& armour, const Setup& set) {
     if (!Popup("fittings")) return;
     auto& list = s.edit.fittings;
+    Text("Keep stores all three sections.");
+    Text("Loading a fitting leaves placement unchanged.");
+    Quiet("Save in Cape Studio keeps placement too.");
+    Gap();
     Quiet(list.empty() ? "No fittings kept yet." : "Use a fitting");
     int use = -1, drop = -1;
     for (int i = 0; i < int(list.size()); ++i) {
@@ -1219,7 +1300,7 @@ void MyFittings(const std::string& cape, const std::string& armour, const Setup&
     g.nextWidth(Em() * 11);
     const bool typed = g.input("##fitname", "Name for this fitting", s.name, sizeof(s.name), 64  , nullptr, nullptr);
     Next();
-    if (Button("Keep") || typed) {
+    if (Button("Keep", "Enter an existing name to replace that fitting.") || typed) {
         if (const auto name = FittingName(s.name); !name.empty()) {
             const auto it = std::find_if(list.begin(), list.end(), [&](const auto& f) { return f.name == name; });
             if (it != list.end()) { it->fit = set.fit; it->fromPreset = false; }
@@ -1234,6 +1315,7 @@ void MyFittings(const std::string& cape, const std::string& armour, const Setup&
         auto to = set;
         to.fit = list[use].fit;
         Draft(cape, armour, to);
+        s.note = "Loaded \"" + list[use].name + "\". Placement unchanged.";
         g.closePopup();
     }
     if (drop >= 0) {
@@ -1243,70 +1325,171 @@ void MyFittings(const std::string& cape, const std::string& armour, const Setup&
     g.endPopup();
 }
 
-void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, const Setup& set) {
-    if (g.beginChild("fit", size, 1, 0)) {
-        g.fontScale(s.scale);
-        if (g.alignText) g.alignText();
-        Text("Manual fit");
-        g.sameLine(size.x - WidthOf("Close") - RowHeight() - Em() * .5f, -1.0f);
-        if (Button("Close##fit")) s.fitOpen = false;
-        Colored(kNote, "Experimental");
-        {
-            const float box = Em() * 3.6f;
-            auto drawFitRow = [&](const FitRow& row) {
-                const auto& k = dc::Fitting::kValues[row.slot];
-                const float scale = row.share ? 100.0f : kCmPerUnit;
-                const bool own = std::fabs(set.fit.v[row.slot] - k.def) > 1e-3f;
-                const auto label = std::string(row.name) + (row.share ? " %" : " (cm)");
-                Colored(own ? ImVec4{1, 1, 1, 1} : kQuiet, own ? label + "  *" : label);
-                Tip(row.tip);
-                float shown = set.fit.v[row.slot] * scale;
-                std::optional<float> to;
-                g.nextWidth(std::max(40.0f, Width() - box - Em() * .3f));
-                if (g.slider((std::string("##fit") + k.key).c_str(), &shown, k.min * scale, k.max * scale, "", kSliderClamp)) to = shown / scale;
-                if (g.hovered(0) && g.doubleClick(0)) { to = k.def; s.held = row.slot; }
-                else if (s.held == row.slot) {
-                    if (g.active()) to.reset();
-                    else s.held = -1;
-                }
-                Tip(std::string(row.tip) + " Double click sets it back.");
-                g.sameLine(0.0f, Em() * .3f);
-                g.nextWidth(box);
-                float typed = set.fit.v[row.slot] * scale;
-                if (g.number((std::string("##num") + k.key).c_str(), &typed, 0, 0, row.share ? "%.0f" : "%.1f", 0) && std::isfinite(typed)) to = typed / scale;
-                if (to) {
-                    auto n = set;
-                    n.fit.v[row.slot] = std::clamp(*to, k.min, k.max);
-                    Draft(cape, armour, n, false);
-                }
-            };
-            for (const auto& row : kFit) drawFitRow(row);
-            Title("Collar position");
-            for (const auto& row : kCollarFit) drawFitRow(row);
-            const bool anyNeck = set.fit.v[dc::Fitting::NeckInnerX] != 0.f ||
-                                 set.fit.v[dc::Fitting::NeckInnerY] != 0.f ||
-                                 set.fit.v[dc::Fitting::NeckOuterX] != 0.f ||
-                                 set.fit.v[dc::Fitting::NeckOuterY] != 0.f ||
-                                 set.fit.v[dc::Fitting::NeckBothX] != 0.f ||
-                                 set.fit.v[dc::Fitting::NeckBothY] != 0.f;
-            if (s.editAll || s.previewHasNeckHole || anyNeck) {
-                Title("Collar opening");
-                for (const auto& row : kNeckFit) drawFitRow(row);
-            }
-            Gap();
-            {
-                Only any(set.fit.any(), nullptr);
-                if (Button("Reset fitting")) {
-                    auto n = set;
-                    n.fit = {};
-                    Draft(cape, armour, n);
-                }
-            }
-            if (WidthOf("Reset fittingMy fittings") + RowHeight() * 4 < Width()) Next();
-            if (ListButton("My fittings", "fittings")) g.openPopup("fittings", 0);
-            MyFittings(cape, armour, set);
+bool EditFitRow(const FitRow& row, float& value, float base, const char* reference, float labelWidth, bool& immediate) {
+    const auto& k = Fit::kValues[row.slot];
+    const bool changed = value != base;
+    const auto name = Marked(row.name, changed);
+    const auto target = std::format("{}  {}", reference, FitValueText(row, base));
+    const auto tip = std::format("{} {}", row.tip, target);
+    const float width = Width(), gap = Em() * .25f;
+    const float reset = WidthOf("Reset") + std::max(20.f, Em() * 1.25f);
+    std::optional<float> to;
+    if (row.unit == Unit::Toggle) {
+        bool on = value >= .5f;
+        if (changed) g.pushColor(kColText, kNote);
+        if (g.checkbox((name + "###fit" + k.key).c_str(), &on)) {
+            to = on ? 1.f : 0.f;
+            immediate = true;
         }
-        Quiet("Save keeps it for " + std::string(kLevels[int(s.editAll ? Level::All : s.scope)]) + ". My fittings keeps a copy for any cape.");
+        if (changed) g.popColor(1);
+        Tip(tip);
+        const float used = WidthOf(name) + RowHeight() + std::max(6.f, gap);
+        if (width - reset > used) g.sameLine(0.f, std::max(gap, width - used - reset));
+    } else {
+        const bool percent = row.unit == Unit::Percent;
+        const float scale = percent ? 100.f : kCmPerUnit;
+        const float box = std::max(Em() * 3.2f, WidthOf("-25.7") + Em() * .8f);
+        const float track = width - box - reset - 2 * gap;
+        const bool inlineLabel = track - labelWidth >= Em() * 3.5f;
+        if (inlineLabel) g.alignText();
+        if (changed) g.pushColor(kColText, kNote);
+        Text(name);
+        if (changed) g.popColor(1);
+        Tip(tip);
+        if (inlineLabel) g.sameLine(0.f, std::max(gap, labelWidth - WidthOf(name)));
+        float shown = value * scale;
+        g.nextWidth(std::max(Em() * 2.f, track - (inlineLabel ? labelWidth : 0.f)));
+        if (g.slider((std::string("##fit") + k.key).c_str(), &shown, k.min * scale, k.max * scale, "", kSliderClamp)) {
+            const float precision = percent ? 1.f : 10.f;
+            to = std::round(shown * precision) / (precision * scale);
+        }
+        if (g.hovered(0) && g.doubleClick(0)) {
+            to = base;
+            immediate = true;
+            s.held = row.slot;
+        } else if (s.held == row.slot) {
+            if (g.active()) to.reset();
+            else s.held = -1;
+        }
+        Tip(tip + "  Double-click to reset.");
+        g.sameLine(0.f, gap);
+        g.nextWidth(box);
+        float typed = to.value_or(value) * scale;
+        if (g.number((std::string("##num") + k.key).c_str(), &typed, 0, 0, percent ? "%.0f" : "%.1f", 0)) to = typed / scale;
+        Tip(tip);
+        g.sameLine(0.f, gap);
+    }
+    if (ResetButton(k.key, changed, target)) {
+        to = base;
+        immediate = true;
+    }
+    if (!to || !std::isfinite(*to)) return false;
+    const float next = std::clamp(*to, k.min, k.max);
+    if (value == next) return false;
+    value = next;
+    return true;
+}
+
+void FitFields(const std::string& cape, const std::string& armour, Setup& set, const Fit& base, const char* reference) {
+    const auto part = Part(s.fitTab);
+    const bool advancedChanged = PartChanged(part, set.fit, base, true);
+    bool advanced = false;
+    float labelWidth = 0;
+    for (const auto& row : kFit) {
+        if (row.part != part || row.unit == Unit::Toggle) continue;
+        if (row.advanced) {
+            advanced = true;
+            if (!s.fitExtras[s.fitTab]) continue;
+        }
+        labelWidth = std::max(labelWidth, WidthOf(Marked(row.name, true)) + Em() * .35f);
+    }
+    bool changed = false, immediate = false;
+    const auto edit = [&](const FitRow& row) {
+        if (row.heading) Title(row.heading);
+        if (EditFitRow(row, set.fit.v[row.slot], base.v[row.slot], reference, labelWidth, immediate)) changed = true;
+    };
+    for (const auto& row : kFit)
+        if (row.part == part && !row.advanced) edit(row);
+    if (advanced) {
+        bool& open = s.fitExtras[s.fitTab];
+        Gap();
+        const auto label = Marked(open ? "- Advanced" : "+ Advanced", advancedChanged);
+        if (Lit(label + "###fitextras", open, "Fine adjustments from earlier fittings. Reset section includes these values.")) open = !open;
+        if (open)
+            for (const auto& row : kFit)
+                if (row.part == part && row.advanced) edit(row);
+    }
+    if (changed) Draft(cape, armour, set, immediate);
+}
+
+void FitTextSize(float target) {
+    g.fontScale(1.f);
+    g.fontScale(target / std::max(1.f, Em()));
+}
+
+void DrawFit(ImVec2 size, const std::string& cape, const std::string& armour, Setup set) {
+    const float textSize = Em();
+    if (!g.beginChild("fit", size, 1, 0)) { g.endChild(); return; }
+    FitTextSize(textSize);
+    const auto base = s.editAll ? Setup{} : Look("", "").set;
+    const char* reference = s.editAll ? "Default" : "Global";
+    const float width = Width();
+    g.alignText();
+    Text("Manual fit");
+    if (WidthOf("Manual fitMy fittings") + Em() * 3.5f < width) Next();
+    if (ListButton("My fittings", "fittings")) g.openPopup("fittings", 0);
+    Tip("Store or load all three sections. Placement stays as it is. Save keeps placement too.");
+    MyFittings(cape, armour, set);
+    if (WidthOf("Manual fitMy fittingsClose") + Em() * 7.f < width) Next();
+    if (Button("Close##fit", "Reopen Manual fit under Physics.")) s.fitOpen = false;
+
+    const bool placed = set.tuckUnder != base.tuckUnder;
+    int shoulder = int(set.tuckUnder);
+    const auto over = Marked(kShoulderNames[0], placed && !shoulder);
+    const auto under = Marked(kShoulderNames[1], placed && shoulder);
+    const char* names[] = {over.c_str(), under.c_str()};
+    if (Segments("placement", names, kShoulderTips, shoulder)) {
+        set.tuckUnder = shoulder != 0;
+        Draft(cape, armour, set);
+    }
+    if (WidthOf(over + under + "Reset") + Em() * 4.f < width) Next();
+    if (ResetButton("placement", placed, std::format("{}  {}", reference, kShoulderNames[base.tuckUnder]))) {
+        set.tuckUnder = base.tuckUnder;
+        Draft(cape, armour, set);
+    }
+    if (set.tuckUnder) Quiet("Show collar keeps cloth around the neck.");
+    Colored(kNote, s.editAll ? "* Differs from default" : "* Differs from Global");
+    Tip(s.editAll ? "Reset restores the original values." : "Reset copies the current Global value, including unsaved Global edits.");
+
+    const auto whole = Marked(kParts[0], PartChanged(Part::Whole, set.fit, base.fit));
+    const auto collar = Marked(kParts[1], PartChanged(Part::Collar, set.fit, base.fit));
+    const auto cloth = Marked(kParts[2], PartChanged(Part::Cape, set.fit, base.fit));
+    const char* tabs[] = {whole.c_str(), collar.c_str(), cloth.c_str()};
+    const bool switched = Segments("fitpart", tabs, kPartTips, s.fitTab);
+    if (!set.fit.showCollar() && !set.fit.showCape()) Colored(kNote, "Both parts are hidden.");
+    const auto part = Part(s.fitTab);
+    const bool inlineReset = WidthOf("Reset sectionReset all") + Em() * 3.5f < width;
+    ImVec2 room;
+    g.available(&room);
+    const float footer = (RowHeight() + Em() * .5f) * (inlineReset ? 1.f : 2.f);
+    if (g.beginChild("fitFields", {0.f, std::max(2.f * RowHeight(), room.y - footer)}, 0, 0)) {
+        FitTextSize(textSize);
+        if (switched) g.setScroll(0.f);
+        FitFields(cape, armour, set, base.fit, reference);
+    }
+    g.endChild();
+
+    if (ResetButton("part", PartChanged(part, set.fit, base.fit),
+                    std::format("Restore {} values in {}.", reference, kParts[s.fitTab]), "Reset section")) {
+        ResetPart(part, set.fit, base.fit);
+        Draft(cape, armour, set);
+    }
+    if (inlineReset) Next();
+    if (ResetButton("fit", placed || set.fit != base.fit,
+                    std::format("Restore {} values for placement and all three sections.", reference), "Reset all")) {
+        set.tuckUnder = base.tuckUnder;
+        set.fit = base.fit;
+        Draft(cape, armour, set);
     }
     g.endChild();
 }
@@ -1572,7 +1755,7 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             if (set.mode == CapeMode::Full) Text(std::string("Shoulders  ") + kShoulderNames[set.tuckUnder]);
             if (set.mode != CapeMode::Off) {
                 Text(std::string("Hide armour  ") + kHideNames[int(set.hide)]);
-                Text(std::string("Hide cape  ") + kHideCapeNames[set.hideCape]);
+                Text(std::string("Cape clipping  ") + kHideCapeNames[set.hideCape]);
                 Text(std::string(kHideCollar) + (set.hideCollar ? "  On" : "  Off"));
             }
             Quiet("Turn on the override to restore and edit its settings.");
@@ -1593,25 +1776,35 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
             if (g.beginChild("setup_body", {0.0f, bodyH}, 1, 0)) {
                 g.fontScale(s.scale);
                 if (s.setupTab == 0) {
-                    const float column = std::max(Em() * 6.6f, WidthOf("Shoulder fit") + Em() * .4f);
+                    const float column = std::max(Em() * 7.f, WidthOf("Cape clipping") + Em() * .65f);
                     const auto label = [&](const char* text) { g.alignText(); Quiet(text); g.sameLine(column, -1.0f); };
                     int mode = int(set.mode), hide = int(set.hide);
                     label("Physics");
-                    if (Segments("mode", kModeShort, kModeTips, mode)) { set.mode = CapeMode(mode); Draft(cape, armour, set); }
+                    if (Segments("mode", kModeShort, kModeTips, mode)) {
+                        set.mode = CapeMode(mode);
+                        if (set.mode == CapeMode::Full) s.fitOpen = true;
+                        Draft(cape, armour, set);
+                    }
                     if (set.mode == CapeMode::Full) {
-                        label("Shoulder fit");
-                        int shoulder = int(set.tuckUnder);
-                        if (Segments("shoulder", kShoulderNames, kShoulderTips, shoulder)) { set.tuckUnder = shoulder != 0; Draft(cape, armour, set); }
-                        if (column + WidthOf("Over shoulder padsTuck underAdjust fitting") + Em() * 4.f < Width()) Next();
-                        if (Lit("Adjust fitting", s.fitOpen, "Adjust the cape, shoulders, collar position and opening.")) s.fitOpen = !s.fitOpen;
+                        label("Manual fit");
+                        if (Lit(s.fitOpen ? "Close fitting" : "Open fitting", s.fitOpen,
+                                "Choose shoulder placement and adjust the whole cloak, collar or cape.")) s.fitOpen = !s.fitOpen;
+                        Next();
+                        Quiet(kShoulderNames[set.tuckUnder]);
                     } else {
-                        Quiet(kModeTips[mode]);
+                        if (Button("Open fitting", "Switch to Move and fit and open the fitting controls.")) {
+                            set.mode = CapeMode::Full;
+                            s.fitOpen = true;
+                            Draft(cape, armour, set);
+                        }
+                        Next();
+                        Quiet("Switches to Move and fit.");
                         if (set.fit.any() || set.tuckUnder) Quiet("Fitting settings are inactive.");
                     }
                     if (set.mode != CapeMode::Off) {
                         label("Hide armour");
                         if (Segments("hide", kHideNames, kHideTips, hide)) { set.hide = HideMode(hide); Draft(cape, armour, set); }
-                        label("Hide cape");
+                        label("Cape clipping");
                         int hideCape = int(set.hideCape);
                         if (Segments("hidecape", kHideCapeNames, kHideCapeTips, hideCape)) { set.hideCape = hideCape != 0; Draft(cape, armour, set); }
                         {
@@ -1687,7 +1880,7 @@ void DrawSetup(ImVec2 size, const std::string& selectedCape, const std::string& 
                     const auto text = std::format("{}  ({}{}{}{}{}{})##load{}", name, kModeShort[int(from.mode)],
                                                   Tucked(from) ? ", tuck under" : "",
                                                   from.mode != CapeMode::Off ? ", hide armour " + Lower(kHideNames[int(from.hide)]) : "",
-                                                  from.mode != CapeMode::Off && from.hideCape ? ", hide cape to collar" : "",
+                                                  from.mode != CapeMode::Off && from.hideCape ? ", cape clipping to collar" : "",
                                                   from.mode != CapeMode::Off && from.hideCollar ? ", hide collar clipping" : "",
                                                   from.mode == CapeMode::Full && from.fit.any() ? ", manual fit" : "", id);
                     if (g.selectable(text.c_str(), false, 0, {})) Draft(cape, armour, from);
@@ -1863,14 +2056,14 @@ void DrawCapes() {
     ImVec2 at, room;
     g.pos(&at);
     g.available(&room);
-    const float gap = Em() * .3f, left = std::floor(room.x * .365f), right = std::floor(room.x * .2f), middle = room.x - left - right - 2 * gap;
+    const float gap = Em() * .3f, left = std::floor(room.x * .31f), right = std::floor(room.x * .18f), middle = room.x - left - right - 2 * gap;
     const float setup = s.setupTab == 0 ? std::min(room.y * .48f, RowHeight() * 10 + Em() * 4.5f) : room.y * .62f, view = room.y - setup - gap;
     DrawList(false, {left, room.y});
     const auto cape = s.editAll ? std::string{} : KeyOf(s.cape);
     const auto armour = s.editAll ? std::string{} : KeyOf(s.armour);
     const auto n = Look(cape, armour);
     const bool canFit = n.set.mode == CapeMode::Full && (s.editAll || (!cape.empty() && !Inactive(cape, armour)));
-    const float fit = s.fitOpen && canFit ? std::min(Em() * 13.0f, middle * .45f) : 0.0f;
+    const float fit = s.fitOpen && canFit ? std::min(Em() * 22.5f, middle * .48f) : 0.0f;
     g.setPos({at.x + left + gap, at.y});
     DrawView({middle - (fit ? fit + gap : 0), view}, n.set);
     if (fit) {
@@ -1914,33 +2107,61 @@ void DrawPlain() {
     Quiet(kModeTips[mode]);
     if (c.all.mode == CapeMode::Full) {
         Title("Fitting (experimental)");
+        const Setup base{};
+        Colored(kNote, "* Differs from default");
         int shoulder = int(c.all.tuckUnder);
-        if (Choose("shoulder", {{kShoulderNames[0], kShoulderTips[0]}, {kShoulderNames[1], kShoulderTips[1]}}, shoulder)) {
+        const bool placed = c.all.tuckUnder != base.tuckUnder;
+        if (Choose("shoulder", {{Marked(kShoulderNames[0], placed && !shoulder), kShoulderTips[0]},
+                                {Marked(kShoulderNames[1], placed && shoulder), kShoulderTips[1]}}, shoulder)) {
             c.all.tuckUnder = shoulder != 0;
             SyncGlobal(c);
             Changed(true);
         }
+        if (ResetButton("placement", placed, "Restore the original shoulder placement.", "Reset placement")) {
+            c.all.tuckUnder = base.tuckUnder;
+            SyncGlobal(c);
+            Changed(true);
+        }
+        if (!c.all.fit.showCollar() && !c.all.fit.showCape()) Colored(kNote, "Both parts are hidden.");
+        std::vector<Option> parts;
+        for (int i = 0; i < int(std::size(kParts)); ++i)
+            parts.push_back({Marked(kParts[i], PartChanged(Part(i), c.all.fit, base.fit)), kPartTips[i]});
+        Choose("fitpart", parts, s.fitTab);
+        const auto part = Part(s.fitTab);
+        bool advanced = false;
         for (const auto& row : kFit) {
-            const auto& k = dc::Fitting::kValues[row.slot];
+            if (row.part != part) continue;
+            if (row.advanced && !advanced) { Title("Advanced"); advanced = true; }
+            if (row.heading) Title(row.heading);
+            const auto& k = Fit::kValues[row.slot];
             auto& value = c.all.fit.v[row.slot];
-            if (row.share) Percent(row.name, value, k.min, k.max, row.tip);
-            else Gauge(row.name, value, k.min, k.max, row.tip);
+            const bool changed = value != k.def;
+            const auto label = Marked(row.name, changed);
+            if (row.unit == Unit::Toggle) {
+                bool checked = value >= .5f;
+                if (Check(label.c_str(), checked, row.tip)) value = checked ? 1.f : 0.f;
+            } else if (row.unit == Unit::Percent) Slide(label.c_str(), value, k.min, k.max, "%.0f%%", row.tip, 100.f, k.key);
+            else Slide(label.c_str(), value, k.min, k.max, "%.1f cm", row.tip, kCm, k.key);
+            if (ResetButton(k.key, changed, FitValueText(row, k.def))) {
+                value = k.def;
+                Changed();
+            }
         }
-        Title("Collar position");
-        for (const auto& row : kCollarFit) {
-            const auto& k = dc::Fitting::kValues[row.slot];
-            Gauge(row.name, c.all.fit.v[row.slot], k.min, k.max, row.tip);
+        if (ResetButton("part", PartChanged(part, c.all.fit, base.fit), "Restore the original values for this section.", "Reset section")) {
+            ResetPart(part, c.all.fit, base.fit);
+            Changed();
         }
-        Title("Collar opening");
-        for (const auto& row : kNeckFit) {
-            const auto& k = dc::Fitting::kValues[row.slot];
-            Gauge(row.name, c.all.fit.v[row.slot], k.min, k.max, row.tip);
+        if (ResetButton("fit", placed || c.all.fit != base.fit, "Restore all fitting values and placement.", "Reset all")) {
+            c.all.tuckUnder = base.tuckUnder;
+            c.all.fit = base.fit;
+            SyncGlobal(c);
+            Changed(true);
         }
     }
     if (c.all.mode != CapeMode::Off) {
         Title("Hide armour (experimental)");
         if (Choose("hide", hides, hide)) { c.all.hide = HideMode(hide); SyncGlobal(c); Changed(true); }
-        Title("Hide cape (experimental)");
+        Title("Cape clipping (experimental)");
         int hideCape = int(c.all.hideCape);
         if (Choose("hidecape", {{kHideCapeNames[0], kHideCapeTips[0]}, {kHideCapeNames[1], kHideCapeTips[1]}}, hideCape)) {
             c.all.hideCape = hideCape != 0;

@@ -909,6 +909,9 @@ struct Grid {
     std::vector<std::pair<unsigned,unsigned>> drapePairs;
     std::vector<V3> drape,drapeDir;
     std::vector<float> drapeNeed,drapeH,drapePin;
+    std::vector<V3> ride,rideNew;
+    std::vector<float> rideGrip;
+    std::vector<float> firm;
 
     void wake(const FaceContact& pass,unsigned v) {
         for (unsigned k=pass.edgeStart[v];k<pass.edgeStart[v+1];++k) liveEdges[pass.edgeAt[k]>>6]|=1ull<<(pass.edgeAt[k]&63);
@@ -1395,6 +1398,66 @@ constexpr float kDrapeGap = .7f;
 constexpr float kDrapeEvery = .024f;
 constexpr float kDrapeSlide = 5.f, kDrapeStick = .7f;
 constexpr float kDrapeUp = .04f, kDrapeDown = .16f;
+constexpr float kStapleLift = 4.f;
+constexpr float kStapleHold = .3f;
+constexpr float kStapleGap = .25f;
+constexpr float kSeatReach = 5.f;
+constexpr float kRideFull = 5.f, kRideStick = .45f, kRideMost = 10.f;
+constexpr float kRideLoose = 10.f;
+
+bool rideArmour(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in) {
+    if (!pass.seat(mesh,in) || g.verts.size()!=in.armour->points.size()) return false;
+    const auto n=mesh.rivets.size();
+    const auto& seats=pass.seats;
+    auto& ride=g.ride; auto& grip=g.rideGrip;
+    ride.assign(n,V3{});
+    grip.assign(n,-1.f);
+    size_t known=0;
+    for (size_t i=0;i<n;++i) {
+        const auto& s=seats[i];
+        if (!s.on) continue;
+        const V3 a=g.verts[s.at[0]],b=g.verts[s.at[1]],c=g.verts[s.at[2]];
+        const V3 now=a+(b-a)*s.b+(c-a)*s.c;
+        if (!finite(now) || max3(a.z,b.z,c.z)>1e5f) continue;
+        ride[i]=now-s.rest;
+        grip[i]=1.f;
+        ++known;
+    }
+    if (!known) return false;
+
+    auto& next=g.rideNew;
+    for (int k=0;known<n && k<24;++k) {
+        bool more=false;
+        for (size_t i=0;i<n;++i) {
+            if (grip[i]>=0.f) continue;
+            V3 sum{};
+            int found=0;
+            for (const auto j:{mesh.rivets[i].before,mesh.rivets[i].after}) if (j<n && grip[j]>0.f) { sum+=ride[j]; ++found; }
+            if (!found) continue;
+            ride[i]=sum/float(found);
+            grip[i]=0.f;
+            more=true;
+        }
+        if (!more) break;
+        for (auto& v:grip) if (v==0.f) { v=1.f; ++known; }
+    }
+
+    for (int k=0;k<2;++k) {
+        next=ride;
+        for (size_t i=0;i<n;++i) if (grip[i]>0.f) {
+            const auto b=mesh.rivets[i].before,a=mesh.rivets[i].after;
+            const V3 p=b<n && grip[b]>0.f ? next[b] : next[i],q=a<n && grip[a]>0.f ? next[a] : next[i];
+            ride[i]=next[i]*.5f+(p+q)*.25f;
+        }
+    }
+    for (size_t i=0;i<n;++i) if (grip[i]>0.f) {
+        const float way=len(ride[i]);
+        if (way<=kRideFull) continue;
+        ride[i]*=std::min(kRideMost,kRideFull+(way-kRideFull)*kRideStick)/way;
+        grip[i]=1.f-clamp01((way-kRideFull)/kRideLoose);
+    }
+    return true;
+}
 
 bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput& in,const M34& inv,
                  const MaskPose& draw,float scale,float dt) {
@@ -1402,19 +1465,34 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
     const auto n=binds.size();
     g.drapeRoom.clear();
     if (!in.armour || !in.hasShell || g.verts.empty() || !draw.rest || draw.rest->size()!=n || draw.weights.size()!=n ||
-        !in.boneMats || !in.boneMatCount || in.manualFit || draw.inner) { pass.drapeLift.clear(); return false; }
+        !in.boneMats || !in.boneMatCount || (in.manualFit && mesh.drawStaple.empty()) || draw.inner) { pass.drapeLift.clear(); return false; }
     prepareDraw(g,pass,mesh);
     const auto& weld=pass.drawWeld;
     g.drape=g.cloth;
     g.drapePin.assign(n,0.f);
     g.drapeDir.assign(n,back);
+    const bool riding=rideArmour(g,pass,mesh,in);
+    auto& firm=g.firm;
     for (size_t i=0;i<n;++i) {
         auto& q=g.drape[i];
         if (!mesh.drawPart.empty() && mesh.drawPart[i]) continue;
 
+        V3 move{};
+        float whole=0.f;
+        if (riding) {
+            const auto& s=mesh.shares[i];
+            float slid=0.f;
+            for (size_t k=0;k<s.part.size();++k) if (const float part=s.part[k]; part>0.f && g.rideGrip[s.of[k]]>=0.f) {
+                move+=g.ride[s.of[k]]*part;
+                whole+=part;
+                slid+=part*(1.f-g.rideGrip[s.of[k]]);
+            }
+            firm[i]*=1.f-slid;
+        }
+
         const float seam=binds[i].freeWeight<=0 ? 1.f : draw.wrapped ? clamp01(1.f-binds[i].freeWeight*2.5f) : 0.f;
         if (seam>0) {
-            const V3 loose=q;
+            const V3 loose=q+move;
             float sum;
             const V3 a=g.pins.at(draw.weights[i],(*draw.rest)[i],sum);
             if (sum<.95f || !finite(a)) continue;
@@ -1424,12 +1502,18 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
                 const V3 off=q-pass.drawRest[i];
                 const float far=len(off),full=kDrapeSlide*scale;
                 if (far>full) q=pass.drawRest[i]+off*((full+(far-full)*kDrapeStick)/far);
+                if (whole>0.f) q+=(pass.drawRest[i]-q)*whole+move;
             }
             if (seam<1.f && finite(loose)) q=loose+(q-loose)*seam;
             g.drapePin[i]=clamp01((q.z-1.f)*.25f)*seam;
         }
 
-        else if (binds[i].freeWeight<.4f && finite(q) && q.z<1e5f) g.drapePin[i]=clamp01((q.z-1.f)*.25f)*(1.f-binds[i].freeWeight*2.5f);
+        else if (finite(q) && q.z<1e5f) {
+            q+=move;
+            if (binds[i].freeWeight<.4f) g.drapePin[i]=clamp01((q.z-1.f)*.25f)*(1.f-binds[i].freeWeight*2.5f);
+        }
+
+        if (!firm.empty() && mesh.drawStaple[i]>=.99f && finite(q) && q.z<1e5f) g.drapePin[i]=std::max(g.drapePin[i],firm[i]);
         if (finite(q) && q.z<1e5f) g.drapeDir[i]=outward(q);
     }
     for (const auto& [a,b]:pass.drawPairs) if (g.drape[a].z<1e5f && g.drape[b].z<1e5f) g.drapeDir[a]=g.drapeDir[b]=unitOr(g.drapeDir[a]+g.drapeDir[b],back);
@@ -1633,19 +1717,26 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
 
     g.drapeTwin.assign(n,0);
     for (const auto& [a,b]:pass.drawPairs) if (!g.drapeTwin[a]) g.drapeTwin[b]=1;
-    for (size_t i=0;i<n;++i) if (weld[i]==i && !g.drapeTwin[i] && g.drape[i].z<1e5f) need[i]=probe(g.drape[i],g.drapeDir[i],0.f);
+
+    const auto& above=mesh.drawAbove;
+    const bool whole2=above.size()!=n;
+    const auto shows=[&](size_t i) { return whole2 || above[i]<=0.f; };
+    for (size_t i=0;i<n;++i) if (weld[i]==i && !g.drapeTwin[i] && g.drape[i].z<1e5f && shows(i)) need[i]=probe(g.drape[i],g.drapeDir[i],0.f);
 
     for (const auto& e:pass.drawEdges) {
         const V3 a=g.drape[e.a],b=g.drape[e.b];
         const float l2=len2(a-b);
-        if (a.z>1e5f || b.z>1e5f || l2<4.f || (g.drapeTwin[e.a] && g.drapeTwin[e.b])) continue;
+        const bool rim=shows(e.a)!=shows(e.b);
+        if (a.z>1e5f || b.z>1e5f || (!rim && (l2<4.f || !shows(e.a))) || (g.drapeTwin[e.a] && g.drapeTwin[e.b])) continue;
 
-        const int cuts=l2<16.f ? 1 : l2<56.f ? 2 : 3;
+        const int cuts=l2<4.f ? 0 : l2<16.f ? 1 : l2<56.f ? 2 : 3;
         float h=std::min(need[e.a],need[e.b]);
+        const auto between=[&](float w) { h=probe(a*(1.f-w)+b*w,unitOr(g.drapeDir[e.a]*(1.f-w)+g.drapeDir[e.b]*w,back),h); };
         for (int j=1;j<=cuts;++j) {
             const float w=float(j)/float(cuts+1);
-            h=probe(a*(1.f-w)+b*w,unitOr(g.drapeDir[e.a]*(1.f-w)+g.drapeDir[e.b]*w,back),h);
+            if (!rim || above[e.a]*(1.f-w)+above[e.b]*w<=0.f) between(w);
         }
+        if (rim) between(above[e.a]/(above[e.a]-above[e.b]));
         need[e.a]=std::max(need[e.a],h);
         need[e.b]=std::max(need[e.b],h);
     }
@@ -1654,6 +1745,7 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
         for (size_t k=0;k+2<ids.size();k+=3) {
             const unsigned t[3]={weld[ids[k]],weld[ids[k+1]],weld[ids[k+2]]};
             if (g.drapeTwin[t[0]] && g.drapeTwin[t[1]] && g.drapeTwin[t[2]]) continue;
+            if (!shows(t[0]) && !shows(t[1]) && !shows(t[2])) continue;
             const V3 a=g.drape[t[0]],b=g.drape[t[1]],c=g.drape[t[2]];
             if (const float high=max3(a.z,b.z,c.z); high>1e5f || high<2.f-kDrapeLow) continue;
             const float size=len2(cross(b-a,c-a));
@@ -1662,6 +1754,7 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
             float h=std::min({need[t[0]],need[t[1]],need[t[2]]});
             for (int j=0;j<inner;++j) {
                 const float w0=j==0 ? 1/3.f : j==1 ? .6f : .2f,w1=j==0 ? 1/3.f : j==2 ? .6f : .2f,w2=1.f-w0-w1;
+                if (!whole2 && above[t[0]]*w0+above[t[1]]*w1+above[t[2]]*w2>0.f) continue;
                 h=probe(a*w0+b*w1+c*w2,unitOr(g.drapeDir[t[0]]*w0+g.drapeDir[t[1]]*w1+g.drapeDir[t[2]]*w2,back),h);
             }
             for (const auto v:t) need[v]=std::max(need[v],h);
@@ -1693,6 +1786,8 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
     for (int k=0;k<rings;++k) around([](float a,float b) { return std::min(a,b); });
     for (int k=0;k<rings;++k) around([](float a,float b) { return std::max(a,b); });
     for (const auto v:near) need[v]=std::min(need[v],low[v]+kDrapeThin*scale);
+    if (!firm.empty()) for (const auto v:near)
+        need[v]=std::clamp(need[v]-(kDrapeGap-kStapleGap)*firm[v]*scale,0.f,(kStapleLift+(kDrapeReach-kStapleLift)*(1.f-firm[v]))*scale);
 
     if (const bool spent=visits>kDrapeBudget && h.size()==n; !spent) {
         measured=true;
@@ -1719,7 +1814,8 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
                 g.sum[v]=sum;
             }
             for (size_t j=0;j<reach[k];++j)
-                if (const auto v=near[j]; pass.linkSum[v]>0) h[v]=std::max(need[v],h[v]+(g.sum[v]/pass.linkSum[v]-h[v])*.8f);
+                if (const auto v=near[j]; pass.linkSum[v]>0)
+                    h[v]=std::max(need[v],h[v]+(g.sum[v]/pass.linkSum[v]*(firm.empty() ? 1.f : 1.f-kStapleHold*firm[v])-h[v])*.8f);
             for (const auto& [a,b]:g.drapePairs) h[a]=h[b]=std::max(h[a],h[b]);
         }
     } else pass.drapePose.clear();
@@ -1734,6 +1830,7 @@ bool drapeCollar(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInpu
         lift[i]+=(t-lift[i])*(t>lift[i] ? up : down);
         if (g.drape[i].z>1e5f) continue;
         const float fade=binds[i].freeWeight<=0 ? 1.f : clamp01((g.drape[i].z+kDrapeLow)*.1f);
+        if (!firm.empty()) lift[i]=std::min(lift[i],(kStapleLift+(kDrapeReach-kStapleLift)*(1.f-firm[i]))*scale);
         g.drape[i]+=g.drapeDir[j]*(lift[i]*fade);
     }
 
@@ -2201,8 +2298,12 @@ void fitSurface(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
                 a.pass=static_cast<unsigned char>(iter);
             }
             if (!a.way) return;
-            const float h=std::min(a.push,(draw.inner ? (a.upper ? 5.f : iter?12.f:20.f) :
+            float h=std::min(a.push,(draw.inner ? (a.upper ? 5.f : iter?12.f:20.f) :
                 wrapped ? (iter?3.f:7.f) : a.upper ? (iter?2.f:5.f) : (iter && !a.deep ? 3.f : 12.f))*scale);
+            if (!g.firm.empty()) {
+                h*=1.f-std::min({g.firm[i],g.firm[j],g.firm[k]});
+                if (h<.01f) return;
+            }
             (a.way==1 ? moveUp : a.way==2 ? moveFront : moveBack)=true;
             auto& dst=a.way==1 ? g.target : a.way==2 ? g.sum : g.count;
             for (auto v:{i,j,k}) dst[weld[v]]=std::max(dst[weld[v]],h);
@@ -2437,6 +2538,8 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
         g.boxRuns(pass.runsOf(*in.armour));
         ++pass.runAge;
     }
+
+    if (draw.inner) g.firm.clear(); else g.firm=mesh.drawStaple;
     const bool draped=drapeCollar(g,pass,mesh,in,inv,draw,scale,dt);
     auto keepDrape=[&] {
         if (draped) for (size_t i=0;i<count;++i) if (g.drapePin[i]>0) g.adjusted[i]+=(g.drape[i]-g.adjusted[i])*g.drapePin[i];
@@ -2808,7 +2911,7 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
                 (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
             const float x=std::abs(r.x);
             const float hood=mesh.drawHold.empty() ? 1.f : 1.f-clamp01(mesh.drawHold[i]);
-            const float w=hood*ease((r.z+34.f)/43.f)*ease((39.f-r.z)/11.f);
+            const float w=hood*ease((r.z+34.f)/43.f)*ease((39.f-r.z)/11.f)*(g.firm.empty() ? 1.f : 1.f-g.firm[i]);
             const float side=ease((x-3.f)/10.f);
             const float seat=ease((r.z-1.f)/13.f)*side;
             const float neck=ease(x/3.f);
@@ -2820,7 +2923,7 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
         }
     }
 
-    if (pass.rise>.01f && !draw.inner && pass.drawRest.size()==count) {
+    if (pass.rise>.01f && !draw.inner && !mesh.fastBack && pass.drawRest.size()==count) {
         struct Band { V3 point{}; float weight=0.f; };
         struct Section { Band collar,free,next; V3 end{}; float amount=0.f; };
         Section section[5]{};
@@ -3005,6 +3108,13 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
             }
             if (!moved) break;
         }
+    }
+
+    if (!g.firm.empty()) {
+        const auto& at=draped ? g.drape : g.cloth;
+        for (size_t i=0;i<count;++i)
+            if (const float h=g.firm[i]*(mesh.drawHold.empty() ? 1.f : 1.f-mesh.drawHold[i]); h>0 && finite(at[i]) && at[i].z<1e5f)
+                g.adjusted[i]+=(at[i]-g.adjusted[i])*h;
     }
     rideHood(g,mesh,draw,in);
     for(size_t i=0;i<count;++i) {
@@ -3356,6 +3466,68 @@ void DrawnCape(const ClothMesh& mesh,const std::vector<V3>& pos,const std::vecto
     PinPose pins;
     pins.load(in,inv);
     PosePinned(mesh,pins,refToSkin,weights,skin,out);
+}
+
+bool FaceContact::seat(const ClothMesh& mesh,const FrameInput& in) {
+    const auto n=mesh.rivets.size();
+    if (!n || mesh.shares.size()!=mesh.shapes[0].verts.size() || !in.armour || !in.armour->faces) {
+        if (!seats.empty()) dropSeats();
+        return false;
+    }
+    if (seats.size()==n && carried.size()==mesh.restPos.size() && seatOf.lock()==in.armour)
+        return std::find(gripped.begin(),gripped.end(),1)!=gripped.end();
+    seatOf=in.armour;
+    seats.assign(n,{});
+    gripped.assign(n,0);
+    const auto& fixed=in.armour->indices; const auto& furs=in.armour->peltIndices;
+    const auto faces=in.armour->facesFor(in.hasBindAlign ? in.bindAlign : in.armour->restTurn,tuckUnder);
+    for (size_t i=0;i<n;++i) {
+        ArmourFaces::Hit hit;
+        if (!faces.nearest(mesh.rivets[i].at,kSeatReach,hit)) continue;
+        const bool fur=3*size_t(hit.face)>=fixed.size();
+        const auto& ids=fur ? furs : fixed;
+        const size_t at=3*size_t(hit.face)-(fur ? fixed.size() : 0);
+        if (at+2>=ids.size()) continue;
+        const auto* t=ids.data()+at;
+        seats[i]={{t[0],t[1],t[2]},hit.u,hit.v,hit.at,true};
+        gripped[i]=1;
+    }
+    for (bool more=true;more;) {
+        more=false;
+        for (size_t i=0;i<n;++i) if (!gripped[i])
+            for (const auto j:{mesh.rivets[i].before,mesh.rivets[i].after}) if (j<n && gripped[j]) { gripped[i]=1; more=true; break; }
+    }
+    carried.assign(mesh.restPos.size(),0.f);
+    const auto& binds=mesh.shapes[0].verts;
+    bool any=false;
+    for (size_t i=0;i<binds.size();++i) {
+        const auto& b=binds[i];
+        if (b.tri!=RenderBinding::kDirect || b.p0>=carried.size()) continue;
+        const auto& s=mesh.shares[i];
+        float whole=0.f;
+        for (size_t k=0;k<s.part.size();++k) if (s.part[k]>0.f && gripped[s.of[k]]) whole+=s.part[k];
+        if (!mesh.hold.empty()) whole*=1.f-mesh.hold[b.p0];
+        carried[b.p0]=std::max(carried[b.p0],clamp01(whole));
+        any|=whole>0.f;
+    }
+    return any || std::find(gripped.begin(),gripped.end(),1)!=gripped.end();
+}
+
+void FaceContact::reshape(const std::vector<V3>& move) {
+    dropSeats();
+    drawEdges.clear(); drawWeld.clear();
+    turnRoot.clear(); turnSide.clear();
+    landShift.clear();
+    pairOf=nullptr;
+    drawFresh=false;
+    reuseTime=1.f;
+    const auto along=[&](std::vector<V3>& v) {
+        if (v.size()!=move.size()) { v.clear(); return; }
+        for (std::size_t i=0;i<v.size();++i) v[i]+=move[i];
+    };
+    along(previousFit);
+    along(shoulderRest);
+    if (warmIsPosition) along(warmStart);
 }
 
 void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimParams& p, float dt, StepStats& stats, const MaskPose* draw) {

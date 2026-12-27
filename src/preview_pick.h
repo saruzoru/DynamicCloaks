@@ -14,6 +14,7 @@ struct View {
     float distance = 1.0f;
     float panX = 0.f, panY = 0.f;
     bool armourOnly = false;
+    bool through = false;
 };
 
 namespace picking {
@@ -168,9 +169,9 @@ inline bool PickArmour(const Frame& frame, const View& view, unsigned width, uns
 }
 
 inline bool ProjectArmour(const Frame& frame, const View& view, unsigned width, unsigned height,
-                          const V3& p, float& px, float& py) {
+                          const V3& p, float& px, float& py, float slack = .05f) {
     picking::Camera cam;
-    if (!finite(p) || !cam.set(view,width,height)) return false;
+    if (!frame.still || !finite(p) || !cam.set(view,width,height)) return false;
     const V3 d = p - cam.eye;
     const float z = dot(d,cam.fwd);
     if (!(z >= cam.nearZ && z < cam.farZ)) return false;
@@ -178,7 +179,7 @@ inline bool ProjectArmour(const Frame& frame, const View& view, unsigned width, 
     const float y = (1.f - cam.dy - dot(d,cam.up)*cam.sy/z)*(.5f*height);
     if (!(x >= 0 && x < width && y >= 0 && y < height)) return false;
     float depth;
-    if (!picking::surface().first(frame.still,cam,d/z,depth) || std::abs(depth-z) > .05f) return false;
+    if (picking::surface().first(frame.still,cam,d/z,depth) && z-depth > slack) return false;
     px = x; py = y;
     return true;
 }

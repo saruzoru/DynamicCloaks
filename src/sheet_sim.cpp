@@ -202,7 +202,27 @@ void SheetSim::reset() {
     first_ = true;
 }
 
-void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats) {
+void SheetSim::hang(const SheetSim& as) {
+    if (!init_ || !as.init_ || as.cols_ < 2 || as.rows_ < 2) return;
+    const auto& now = as.grid_.positions();
+    const auto& rest = as.grid_.restPositions();
+    const auto part = [](std::size_t i, std::size_t n, std::size_t of, std::size_t& at) {
+        const float t = float(i) * float(of - 1) / float(std::max<std::size_t>(n, 2) - 1);
+        at = std::min(std::size_t(t), of - 2);
+        return t - float(at);
+    };
+    std::vector<V3> off(cols_ * rows_);
+    for (std::size_t r = 0; r < rows_; ++r) for (std::size_t k = 0; k < cols_; ++k) {
+        std::size_t c, e;
+        const float x = part(k, cols_, as.cols_, c), y = part(r, rows_, as.rows_, e);
+        const auto at = [&](std::size_t i) { return now[i] - rest[i]; };
+        const std::size_t i = e * as.cols_ + c;
+        off[r * cols_ + k] = (at(i) * (1.0f - x) + at(i + 1) * x) * (1.0f - y) + (at(i + as.cols_) * (1.0f - x) + at(i + as.cols_ + 1) * x) * y;
+    }
+    grid_.hang(off);
+}
+
+void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats, const std::vector<float>* carried) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     stats = StepStats{};
@@ -341,6 +361,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
     const V3 upB = unitOr(invRef.vec(V3{0.0f, 0.0f, 1.0f}), V3{0.0f, 0.0f, 1.0f});
     const bool actorInWater = (in.waterZ > -1e29f) && (in.spine2World.m[2][3] < in.waterZ + 28.0f);
     const bool live = mesh_->hasLiveSkin && in.boneMats && in.boneMatCount > 0;
+    if (carried && carried->size() != n) carried = nullptr;
     const float clampedDt = std::clamp(dt, 1e-4f, 0.05f);
     const float ease = first_ ? 1.0f : 1.0f - std::exp(-clampedDt / kPushSmooth);
     const float hipInEase = first_ ? 1.0f : 1.0f - std::exp(-clampedDt / 0.055f);
@@ -385,7 +406,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
                 }
                 if (wSum > 0.01f) {
                     const V3 l = invRef.point(acc * (1.0f / wSum));
-                    if (finite(l)) pin = l;
+                    if (finite(l)) pin = carried ? l + (rest - l) * (*carried)[i] : l;
                 }
             }
             pin += collarOff_[i];
@@ -495,6 +516,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
         hpFloor_[i] = hpFl;
 
         if (in.manualFit && (in.tuckSides & (rest.x<0 ? 2u : 4u))) fin=base+(fin-base)*clamp01((-rest.z+1.f)*.125f);
+        if (!mesh_->staple.empty()) fin = base + (fin - base) * (1.0f - mesh_->staple[i]);
         out_[i] = finite(fin) ? fin : rest;
         if (held) {
             const V3 tgt{home.x, homeY, home.z}, lp = fin - beforeLimbs;
@@ -600,6 +622,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
         V3 add = hipPush_[i];
         const V3& rest = mesh_->restPos[i];
         if (in.manualFit && (in.tuckSides & (rest.x < 0 ? 2u : 4u))) add *= clamp01((-rest.z + 1.0f) * 0.125f);
+        if (!mesh_->staple.empty()) add *= 1.0f - mesh_->staple[i];
         if (finite(add)) {
             out_[i] += add;
             if (hHeld_[i]) hFin_[0][i] = out_[i];

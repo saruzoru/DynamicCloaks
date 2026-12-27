@@ -126,11 +126,17 @@ struct TriGrid {
     const std::vector<std::uint32_t>* tris = nullptr;
     int cellLo[3] = {0, 0, 0}, cellHi[3] = {-1, -1, -1};
 
+    std::vector<std::uint32_t> first, held;
+    std::vector<V3> lows, highs;
+    int size[3] = {0, 0, 0};
+
     void build(const std::vector<V3>& p, const std::vector<std::uint32_t>& t, float cellSize, const std::vector<std::uint8_t>* leaveOut = nullptr) {
         pos = &p;
         tris = &t;
         cell = std::max(cellSize, 0.5f);
         buckets.clear();
+        first.clear();
+        held.clear();
         cellLo[0] = cellLo[1] = cellLo[2] = 0;
         cellHi[0] = cellHi[1] = cellHi[2] = -1;
         bool any = false;
@@ -157,6 +163,73 @@ struct TriGrid {
             }
             any = true;
         }
+        if (!any) return;
+        double cells = 1;
+        for (int k = 0; k < 3; ++k) {
+            const double wide = double(cellHi[k]) - double(cellLo[k]) + 1.0;
+            cells *= wide;
+            size[k] = wide < 4096.0 ? int(wide) : 0;
+        }
+        if (!size[0] || !size[1] || !size[2] || cells > 400000.0) return;
+        first.assign(std::size_t(cells) + 1, 0);
+        for (const auto& [key, list] : buckets) first[number(key.x, key.y, key.z) + 1] = std::uint32_t(list.size());
+        for (std::size_t c = 1; c < first.size(); ++c) first[c] += first[c - 1];
+        held.resize(first.back());
+        for (const auto& [key, list] : buckets) std::copy(list.begin(), list.end(), held.begin() + first[number(key.x, key.y, key.z)]);
+        lows.resize(nt);
+        highs.resize(nt);
+        for (std::uint32_t ti = 0; ti < nt; ++ti) {
+            const V3 &a = p[t[ti * 3]], &b = p[t[ti * 3 + 1]], &c = p[t[ti * 3 + 2]];
+            lows[ti] = vmin(a, vmin(b, c));
+            highs[ti] = vmax(a, vmax(b, c));
+        }
+    }
+    std::size_t number(int x, int y, int z) const {
+        return (std::size_t(x - cellLo[0]) * std::size_t(size[1]) + std::size_t(y - cellLo[1])) * std::size_t(size[2]) + std::size_t(z - cellLo[2]);
+    }
+
+    bool nearCells(const V3& q, const int (&at)[3], std::uint32_t& bestTri, float& bw0, float& bw1, float& bw2, V3& bestPt) const {
+        const float inv = 1.0f / cell, sure = cell * cell * 0.999f;
+        const auto room = [](float d) { return d * 1.0001f + 1e-5f; };
+        const auto span = [](float v, float lo, float hi) { return v < lo ? lo - v : v > hi ? v - hi : 0.0f; };
+        float bestD2 = 1e30f;
+        const auto place = [&](std::uint32_t ti) {
+            const int x = std::max(int(std::floor(lows[ti].x * inv)), at[0] - 1), y = std::max(int(std::floor(lows[ti].y * inv)), at[1] - 1);
+            const int z = std::max(int(std::floor(lows[ti].z * inv)), at[2] - 1);
+            return ((x - at[0] + 1) * 3 + (y - at[1] + 1)) * 3 + (z - at[2] + 1);
+        };
+
+        static constexpr int order[27] = {13, 4, 10, 12, 14, 16, 22, 1, 3, 5, 7, 9, 11, 15, 17, 19, 21, 23, 25, 0, 2, 6, 8, 18, 20, 24, 26};
+        for (const int o : order) {
+            const int c[3] = {at[0] + o / 9 - 1, at[1] + o / 3 % 3 - 1, at[2] + o % 3 - 1};
+            if (c[0] < cellLo[0] || c[0] > cellHi[0] || c[1] < cellLo[1] || c[1] > cellHi[1] || c[2] < cellLo[2] || c[2] > cellHi[2]) continue;
+            const auto n = number(c[0], c[1], c[2]);
+            if (first[n] == first[n + 1]) continue;
+
+            if (bestD2 < sure) {
+                const float x = span(q.x, float(c[0]) * cell, float(c[0] + 1) * cell), y = span(q.y, float(c[1]) * cell, float(c[1] + 1) * cell);
+                const float z = span(q.z, float(c[2]) * cell, float(c[2] + 1) * cell);
+                if (x * x + y * y + z * z > room(bestD2)) continue;
+            }
+            for (auto i = first[n]; i < first[n + 1]; ++i) {
+                const std::uint32_t ti = held[i];
+                const float x = span(q.x, lows[ti].x, highs[ti].x), y = span(q.y, lows[ti].y, highs[ti].y), z = span(q.z, lows[ti].z, highs[ti].z);
+                if (x * x + y * y + z * z > room(bestD2)) continue;
+                float w0, w1, w2;
+                const V3 pt = closestPointOnTri(q, (*pos)[(*tris)[ti * 3]], (*pos)[(*tris)[ti * 3 + 1]], (*pos)[(*tris)[ti * 3 + 2]], w0, w1, w2);
+                const float d2 = len2(q - pt);
+                if (!(d2 < bestD2)) {
+                    if (d2 != bestD2 || ti == bestTri || d2 >= 1e30f) continue;
+                    const int mine = place(ti), other = place(bestTri);
+                    if (mine > other || (mine == other && ti > bestTri)) continue;
+                }
+                bestD2 = d2;
+                bestTri = ti;
+                bw0 = w0; bw1 = w1; bw2 = w2;
+                bestPt = pt;
+            }
+        }
+        return bestD2 < 1e30f;
     }
 
     bool findNearest(const V3& q, std::uint32_t& bestTri, float& bw0, float& bw1, float& bw2, V3& bestPt) const {
@@ -165,6 +238,7 @@ struct TriGrid {
         const int cx = int(std::floor(q.x * inv));
         const int cy = int(std::floor(q.y * inv));
         const int cz = int(std::floor(q.z * inv));
+        if (!first.empty() && finite(q) && nearCells(q, {cx, cy, cz}, bestTri, bw0, bw1, bw2, bestPt)) return true;
         float bestD2 = 1e30f;
         bool found = false;
 
@@ -496,6 +570,30 @@ void bindRide(ClothMesh& mesh,const std::vector<V3>& pos) {
 
 }
 
+constexpr float kStapleEase = 12.0f;
+
+static void easeHeld(std::vector<float>& held, const std::vector<V3>& pos, const std::vector<std::uint32_t>& tris) {
+    std::vector<std::uint32_t> first(held.size() + 1, 0u), front, next;
+    for (const auto v : tris) ++first[v + 1];
+    for (std::size_t v = 0; v < held.size(); ++v) first[v + 1] += first[v];
+    std::vector<std::uint32_t> at(tris.size()), fill = first;
+    for (std::size_t k = 0; k < tris.size(); ++k) at[fill[tris[k]]++] = std::uint32_t(k - k % 3);
+    std::vector<std::uint8_t> queued(held.size(), 0);
+    for (std::uint32_t v = 0; v < held.size(); ++v) if (held[v] > 0.0f) front.push_back(v);
+    for (int round = 0; round < 256 && !front.empty(); ++round) {
+        next.clear();
+        for (const auto v : front) queued[v] = 0;
+        for (const auto v : front) for (auto k = first[v]; k < first[v + 1]; ++k) for (int j = 0; j < 3; ++j) {
+            const auto o = tris[at[k] + j];
+            const float have = held[v] - len(pos[o] - pos[v]) * (1.0f / kStapleEase);
+            if (o == v || held[o] >= have - 1e-3f) continue;
+            held[o] = have;
+            if (!queued[o]) { queued[o] = 1; next.push_back(o); }
+        }
+        front.swap(next);
+    }
+}
+
 bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& info) {
     info = ClothMeshInfo{};
     ok = false;
@@ -505,6 +603,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     proxySkin.clear();
     hasLiveSkin = false;
     freeWeight.clear();
+    staple.clear();
     invMass.clear();
     vertArea.clear();
     dropFrac.clear();
@@ -525,6 +624,11 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     hold.clear();
     drawPart.clear();
     drawHold.clear();
+    drawStaple.clear();
+    drawAbove.clear();
+    rivets.clear();
+    shares.clear();
+    fastBack = false;
     drawNear.clear();
     rides.clear();
     rideOn.clear();
@@ -546,9 +650,11 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     std::vector<V3> wSkinPos;
     std::vector<BoneSkin4> wSkin;
     std::vector<float> wAnchor;
+    std::vector<float> wStaple;
     std::vector<std::uint32_t> wCount;
     std::vector<std::uint32_t> primToWeld(nPrimary, 0);
     const bool primHasSkin = primary.skinPos.size() == nPrimary && primary.skin.size() == nPrimary;
+    const bool stapled = primary.staple.size() == nPrimary;
 
     for (std::size_t i = 0; i < nPrimary; ++i) {
         const V3 p = primary.pos[i];
@@ -575,10 +681,12 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
                 wSkin.push_back(primary.skin[i]);
             }
             wAnchor.push_back(aw);
+            if (stapled) wStaple.push_back(primary.staple[i]);
             wCount.push_back(1);
             weldGrid[{cx, cy, cz}].push_back(hit);
         } else {
             wAnchor[hit] = std::max(wAnchor[hit], aw);
+            if (stapled) wStaple[hit] = std::max(wStaple[hit], primary.staple[i]);
             ++wCount[hit];
         }
         primToWeld[i] = hit;
@@ -720,7 +828,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         return false;
     }
 
-    std::vector<float> proxyAnchor(nProxy, 0.0f);
+    std::vector<float> proxyAnchor(nProxy, 0.0f), proxyStaple(stapled ? nProxy : 0, -1.0f);
     if (primHasSkin) {
         restSkinPos.resize(nProxy);
         proxySkin.resize(nProxy);
@@ -730,6 +838,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         if (weldToProxy[wv] != 0xFFFFFFFFu) {
             const std::uint32_t pv = weldToProxy[wv];
             proxyAnchor[pv] = std::max(proxyAnchor[pv], wAnchor[wv]);
+            if (stapled) proxyStaple[pv] = std::max(proxyStaple[pv], wStaple[wv]);
             if (primHasSkin) {
                 restSkinPos[pv] = wSkinPos[wv];
                 proxySkin[pv] = wSkin[wv];
@@ -776,6 +885,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         const float hFree = smoothstep(0.08f, 0.24f, drop);
         const float boneFree = 1.0f - smoothstep(0.20f, 0.80f, proxyAnchor[i]);
         float fw = hFree * boneFree;
+        if (stapled && proxyStaple[i] >= 0.0f) fw = 1.0f - proxyStaple[i];
         if (fw < 0.02f || !isCloth(i)) fw = 0.0f;
         else if (fw > 0.98f) fw = 1.0f;
         freeWeight[i] = fw;
@@ -1163,6 +1273,20 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
             drawNear.push_back(wNear[w]);
         }
         bindRide(*this,primary.pos);
+    }
+    if (stapled) {
+        staple.resize(nProxy);
+        for (std::size_t i = 0; i < nProxy; ++i) staple[i] = std::max(0.0f, proxyStaple[i]);
+        for (auto& w : wStaple) w = std::max(0.0f, w);
+        easeHeld(wStaple, wPos, wTris);
+        for (const auto w : primToWeld) drawStaple.push_back(wStaple[w]);
+        if (primary.above.size() == nPrimary) drawAbove = primary.above;
+        fastBack = primary.fastBack;
+        if (primary.shares.size() == nPrimary) {
+            rivets = primary.rivets;
+            shares = primary.shares;
+            for (auto& s : shares) for (int k = 0; k < 6; ++k) if (s.of[k] >= rivets.size()) s.part[k] = 0.0f;
+        }
     }
     info.proxyVerts = std::uint32_t(nProxy);
     info.proxyTris = std::uint32_t(nPT);

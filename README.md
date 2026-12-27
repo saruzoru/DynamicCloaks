@@ -46,14 +46,17 @@ Choose **Save** with **for this combo** to keep the fit and placement.
 ### Fit with points
 
 Select a cape and armour, then choose **Fit with points**. Turn off **Force global** when prompted.
+While you place points the cape is see-through and follows each point you add or drag.
 
-- **Inner collar**. Place at least four points around the neck in order.
-- **Outer collar**. Place at least four points around the first loop, following the shoulders.
-- **Cape edge**. Place at least three points across the upper back, starting at either shoulder.
+- **Inner collar**. Click around the neck opening.
+- **Outer collar**. Click around the shoulders, outside the neck opening.
+- **Cape edge**. Click across the back. The top edge of the cape is pinned to the armour there.
 
-Each group holds up to 16 points. The collar loops close automatically. Drag a point to move it.
-Turn off **Show collar** to fit just the cape edge. Turn off **Show cape** to fit just the collar.
-Choose **Preview fit**, then **Save** for this combo. Incomplete point fits use the sliders.
+**Staple to back** sets five cape edge points along the top of the cape, with the collar shown or hidden.
+Any order works. One point is enough to move the cape. Each line holds up to 16 points.
+The collar is drawn up to the inner points, even with **Hide the cape inside neck and head** turned on.
+Turn off **Show collar** to use only the cape edge. Turn off **Show cape** to use only the collar.
+Choose **Preview fit** to see the finished cape, then **Save** for this combo.
 Turn off **Use points** to return to the sliders without losing your points.
 
 ### Curves

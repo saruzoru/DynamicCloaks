@@ -67,6 +67,8 @@ struct Fitting {
     bool showCollar() const { return v[ShowCollar] >= .5f; }
     bool showCape() const { return v[ShowCape] >= .5f; }
     bool hidesPart() const { return !showCollar() || !showCape(); }
+
+    bool drawsNeck() const { return points.enabled && showCollar() && !points.groups[0].empty(); }
     void clean() {
         for (int i = 0; i < Count; ++i) {
             const auto& k = kValues[i];
@@ -90,7 +92,14 @@ struct Fitting {
     static constexpr float kFree = 2.f;
     float freeZ() const { return 10.f - std::max(10.f - kFree, 1.1f * std::fabs(v[Back])) + v[Drop]; }
 
-    float lineShift() const { return points.enabled ? 0.f : freeZ() - kFree; }
+    float lineShift() const {
+        if (!points.enabled) return freeZ() - kFree;
+        const auto& edge = points.groups[2];
+        if (!showCape() || edge.empty()) return 0.f;
+        float z = 0.f;
+        for (const V3& p : edge) z += p.z;
+        return z / float(edge.size()) - collarStart();
+    }
 
     static float ease(float a, float b, float x) {
         const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);

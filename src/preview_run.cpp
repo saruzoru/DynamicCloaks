@@ -63,7 +63,7 @@ void Run() {
         {
             std::unique_lock lk(r.m);
             const auto live = [&] { return have && mine == r.ticket && Clock::now() - r.asked < kIdle; };
-            r.cv.wait(lk, [&] { return r.next || r.closed || (live() && ((r.state != State::Failed && !r.options.placing && r.options.mode != 2) || seen != r.change)); });
+            r.cv.wait(lk, [&] { return r.next || r.closed || (live() && ((r.state != State::Failed && (!r.options.placing || stage.swings()) && r.options.mode != 2) || seen != r.change)); });
             if (r.closed) {
                 r.closed = false;
                 have = false;
@@ -89,7 +89,7 @@ void Run() {
             ok = stage.set(options, why);
             wait = ok;
         } else wait = true;
-        if (ok && wait && !options.placing) {
+        if (ok && wait && (!options.placing || (!fresh && stage.swings()))) {
             const auto now = Clock::now();
             if (now - due > std::chrono::milliseconds(100)) due = now;
             else if (now < due) std::this_thread::sleep_until(due);
@@ -108,7 +108,7 @@ void Run() {
         if (mine != r.ticket) continue;
         r.state = ok ? State::Ready : State::Failed;
         r.why = std::move(why);
-        r.frame = std::move(out);
+        if (ok || models) r.frame = std::move(out);
         if (!ok && !models) have = true;
     }
 }

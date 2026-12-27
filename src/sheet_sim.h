@@ -16,7 +16,10 @@ class SheetSim {
 public:
     bool init(const ClothMesh* mesh);
     void reset();
-    void step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats);
+
+    void hang(const SheetSim& as);
+
+    void step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats, const std::vector<float>* carried = nullptr);
 
     void resync() {
         grid_.resync();

@@ -451,6 +451,14 @@ void RigSim::reset() {
     bobVel_ = {};
 }
 
+void RigSim::hang(const std::vector<V3>& off) {
+    if (!init_ || off.size() != rest_.size()) return;
+    for (std::size_t i = 0; i < off.size(); ++i)
+        if (invMass_[i] > 0.0f && finite(off[i])) pos_[i] = rest_[i] + off[i];
+    old_ = pos_;
+    prevStepPos_ = pos_;
+}
+
 void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();

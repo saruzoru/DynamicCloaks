@@ -12,6 +12,7 @@
 #include "sheet_sim.h"
 #include "torso_shell.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -76,7 +77,7 @@ struct Options {
 
 struct Batch {
     std::uint32_t look = 0, first = 0, count = 0;
-    bool red = false;
+    bool red = false, cloth = false;
 };
 
 struct Still {
@@ -86,7 +87,9 @@ struct Still {
     std::vector<Look> looks;
 };
 struct Frame {
-    bool placementOnly = false;
+    PointFit points;
+    std::array<std::vector<V3>, 3> lines;
+    std::vector<V3> staples;
     std::shared_ptr<const Still> still;
     std::vector<float> live;
     std::vector<std::uint32_t> indices;
@@ -103,20 +106,23 @@ public:
 
     bool set(const Options& o, std::string& why);
     void step(float dt);
+
+    bool swings() const { return mesh_ && opt_.placing && left_ > 0; }
     void write(Frame& out);
     float buildMs = 0, settleMs = 0;
 
 private:
     void options(const Options& o);
     bool prepareCut();
-    bool rebuild(std::string& why);
+    bool rebuild(std::string& why, bool goOn = false);
     void still();
-    void solve(float dt);
+    void solve(float dt, bool touch = true);
 
     Figure figure_;
     std::shared_ptr<const Cape> cape_;
     std::shared_ptr<Armour> armour_;
     Options opt_;
+    Fitting fit_;
     bool cutTried_ = false, cutReady_ = false;
     cut::CapeCut capeCut_;
     std::vector<cut::CapeDraw> capeDraw_;
@@ -125,6 +131,10 @@ private:
     std::vector<V3> visiblePos_;
     std::vector<std::uint32_t> visible_;
 
+    std::array<std::vector<V3>, 3> lines_;
+    std::vector<V3> staples_;
+    float stapledAt_ = 0;
+    bool stapledUnder_ = false;
     std::vector<std::vector<TuckPoint>> tuck_;
     std::vector<ShapeMeshInput> shape_;
     std::vector<std::vector<float>> uv_;
@@ -138,6 +148,7 @@ private:
     M34 ref_{};
     std::vector<M34> boneMats_;
     float time_ = 0, travel_ = 0, pace_ = 0;
+    int left_ = 0;
 
     std::shared_ptr<Still> still_;
     std::vector<std::uint32_t> base_;

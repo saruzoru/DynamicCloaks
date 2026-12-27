@@ -228,6 +228,8 @@ public:
     float spineZ() const { return spineZ_; }
     void reset();
 
+    void hang(const std::vector<V3>& off);
+
     void resync() { resync_ = true; }
 
     void step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats);

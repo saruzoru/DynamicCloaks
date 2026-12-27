@@ -29,7 +29,7 @@ int main() {
     v.yaw = v.pitch = 0;
     V3 hit{};
     float x{}, y{};
-    CHECK(!PickArmour(frame,v,584,584,292,292,hit));
+    CHECK(!PickArmour(frame,v,584,584,292,292,hit) && !ProjectArmour(frame,v,584,584,{},x,y));
     auto flat = std::make_shared<Still>();
     Look skin;
     skin.skin = true;
@@ -71,6 +71,11 @@ int main() {
     CHECK(PickArmour(frame,v,640,480,320,240,hit) && std::abs(hit.y-14.f)<.001f);
     CHECK(ProjectArmour(frame,v,640,480,hit,x,y));
     CHECK(!ProjectArmour(frame,v,640,480,{0,-14,-28},x,y));
+
+    CHECK(ProjectArmour(frame,v,640,480,{0,14.5f,-28},x,y));
+    CHECK(!ProjectArmour(frame,v,640,480,{0,13.8f,-28},x,y));
+    CHECK(ProjectArmour(frame,v,640,480,{0,13.8f,-28},x,y,.3f));
+    CHECK(!ProjectArmour(frame,v,640,480,{0,13.5f,-28},x,y,.3f));
     v.yaw=3.14159265f;
     CHECK(PickArmour(frame,v,640,480,320,240,hit) && std::abs(hit.y+14.f)<.001f);
     CHECK(!ProjectArmour(frame,v,640,480,{0,14,-28},x,y));

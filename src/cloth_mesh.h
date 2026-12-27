@@ -4,12 +4,16 @@
 
 #include "math_types.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace dc {
+struct Rivet { V3 at; std::uint32_t before = 0, after = 0; };
+struct RivetShare { std::array<std::uint32_t, 6> of{}; std::array<float, 6> part{}; };
+
 struct ShapeMeshInput {
     std::string name;
     std::vector<V3> pos;
@@ -24,6 +28,12 @@ struct ShapeMeshInput {
     std::vector<std::uint32_t> hideVertex;
 
     std::vector<float> hood, cowl;
+
+    std::vector<float> staple;
+    std::vector<Rivet> rivets;
+    std::vector<RivetShare> shares;
+    std::vector<float> above;
+    bool fastBack = false;
     bool twoSided = false;
 };
 
@@ -77,6 +87,7 @@ struct ClothMesh {
     std::vector<BoneSkin4> proxySkin;
     bool hasLiveSkin = false;
     std::vector<float> freeWeight;
+    std::vector<float> staple;
     std::vector<float> invMass;
     std::vector<float> vertArea;
     std::vector<float> dropFrac;
@@ -122,6 +133,11 @@ struct ClothMesh {
     std::vector<float> hold;
     std::vector<std::uint8_t> drawPart;
     std::vector<float> drawHold;
+    std::vector<float> drawStaple;
+    std::vector<float> drawAbove;
+    std::vector<Rivet> rivets;
+    std::vector<RivetShare> shares;
+    bool fastBack = false;
     std::vector<float> drawNear;
 
     struct Ride { std::uint32_t vertex, first, count; };

@@ -59,6 +59,7 @@ struct Constants {
     float tint[4];
 };
 constexpr UINT kSamples = 4;
+constexpr UINT kThrough = 0x7;
 }
 
 void Painter::release() {
@@ -233,7 +234,7 @@ bool Painter::paint(ID3D11Device* dev, ID3D11DeviceContext* ctx, CompileFn compi
         if (!b.count || b.look >= frame.still->looks.size() || (view.armourOnly && !picking::drawable(*frame.still,b))) continue;
         const auto& look = frame.still->looks[b.look];
         auto* srv = (!b.red || look.cutout) && texture ? texture(look) : nullptr;
-        c.look[0] = look.cutout && srv && !view.armourOnly ? 1.0f : 0.0f;
+        c.look[0] = look.cutout && srv && (b.cloth || !(view.armourOnly || view.through)) ? 1.0f : 0.0f;
         c.look[1] = b.red ? 1.0f : 0.0f;
         c.look[2] = srv ? 1.0f : 0.0f;
         for (int k = 0; k < 3; ++k) c.tint[k] = look.tint[k];
@@ -243,6 +244,7 @@ bool Painter::paint(ID3D11Device* dev, ID3D11DeviceContext* ctx, CompileFn compi
         ctx->Unmap(cb_, 0);
         ctx->PSSetShaderResources(0, 1, &srv);
         ctx->RSSetState(b.red ? behind_ : look.twoSided ? twoSided_ : oneSided_);
+        ctx->OMSetBlendState(blend_, bf, b.cloth && view.through ? kThrough : 0xFFFFFFFF);
         ctx->DrawIndexed(b.count, b.first, 0);
     }
     ctx->OMSetRenderTargets(0, nullptr, nullptr);

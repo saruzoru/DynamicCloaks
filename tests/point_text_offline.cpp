@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace {
 using namespace dc;
@@ -27,13 +28,18 @@ PointReader readPoints(std::string_view text) {
 }
 
 bool roundTrip(const PointFit& original) {
-    std::string text;
-    appendPoints(text, original);
-    const auto parsed = readPoints(text);
-    if (!parsed.valid || !(parsed.fit == original)) return false;
-    std::string second;
-    appendPoints(second, parsed.fit);
-    return second == text;
+    for (const bool collar : {false, true}) for (const bool cape : {false, true}) {
+        std::string text;
+        appendPoints(text, original, collar, cape);
+        auto parsed = readPoints(text);
+        if (!parsed.valid || !(parsed.fit == original)) return false;
+        const auto taken = takePoints(parsed, collar, cape);
+        if (!(taken == original)) return false;
+        std::string second;
+        appendPoints(second, taken, collar, cape);
+        if (second != text) return false;
+    }
+    return true;
 }
 }
 
@@ -44,15 +50,15 @@ int main() {
     PointFit fit;
     CHECK(roundTrip(fit));
     std::string output = "showcape=1";
-    appendPoints(output, fit);
+    appendPoints(output, fit, true, true);
     CHECK(output == "showcape=1");
     fit.enabled = true;
     CHECK(roundTrip(fit));
-    appendPoints(output, fit);
-    CHECK(output == "showcape=1 pointmode=1");
+    appendPoints(output, fit, true, true);
+    CHECK(output == "showcape=1 pointmode=2");
 
     fit.groups[0] = {{-4.1234567f, 1.2e-6f, 21.875f}};
-    CHECK(!fit.ready(true, true));
+    CHECK(fit.ready(true, true) && fit.ready(true, false) && !fit.ready(false, true) && !fit.ready(false, false));
     CHECK(roundTrip(fit));
     fit.enabled = false;
     CHECK(roundTrip(fit));
@@ -63,6 +69,22 @@ int main() {
     CHECK(roundTrip(fit));
     fit.enabled = true;
     CHECK(roundTrip(fit));
+
+    output.clear();
+    appendPoints(output, fit, true, true);
+    CHECK(output.starts_with("pointmode=1 "));
+    for (const auto& [text, collar, cape, on] : {
+             std::tuple{"pointmode=1 capeedge=0,-12,7", true, true, false}, {"pointmode=1 capeedge=0,-12,7", false, true, false},
+             {"pointmode=1 capeedge=-9,-12,7,0,-12,7,9,-12,7", true, true, false}, {"pointmode=1 capeedge=-9,-12,7,0,-12,7,9,-12,7", false, true, true},
+             {"pointmode=2 capeedge=0,-12,7", true, true, true}, {"pointmode=0 capeedge=0,-12,7", true, true, false}}) {
+        auto read = readPoints(text);
+        CHECK(read.valid);
+        const auto count = read.fit.groups[2].size();
+        const auto taken = takePoints(read, collar, cape);
+        CHECK(taken.enabled == on && taken.groups[2].size() == count);
+    }
+    auto broken = readPoints("pointmode=1 capeedge=0,-12");
+    CHECK(takePoints(broken, true, true).empty());
     const auto ordered = readPoints("capeedge=1,2,3 outerloop=4,5,6 pointmode=0 innerloop=7,8,9");
     CHECK(ordered.valid && !ordered.fit.enabled && ordered.seen == 15u);
     for (const auto& group : ordered.fit.groups) CHECK(group.size() == 1);
@@ -79,7 +101,7 @@ int main() {
     }
     CHECK(roundTrip(fit));
     std::string full;
-    appendPoints(full, fit);
+    appendPoints(full, fit, true, true);
     CHECK(!readPoints(full + ",1,2,3").valid);
     for (auto key : pointKeys) {
         PointReader twice;
@@ -97,7 +119,7 @@ int main() {
     }
     CHECK(!readPoints("pointmode=1 pointmode=0").valid);
     CHECK(!readPoints("pointmode=1 pointmode=1").valid);
-    for (const char* bad : {"", "true", "-1", "2", "01", "1.0", "0x1"}) {
+    for (const char* bad : {"", "true", "-1", "3", "01", "1.0", "0x1"}) {
         PointReader reader;
         CHECK(reader.consume("pointmode", bad) && !reader.valid);
     }

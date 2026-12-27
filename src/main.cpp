@@ -19,7 +19,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "1.28.0";
+constexpr const char* kVersion = "1.29.0";
 
 using Clock = std::chrono::steady_clock;
 
@@ -68,6 +68,7 @@ struct ActorEntry {
     float jobDt = 0.0f;
     bool resultReady = false;
     bool waitingReadback = false;
+    float measuring = -1.0f;
     Clock::time_point recoverUntil{};
     Clock::time_point meshRetryAfter{};
 
@@ -93,6 +94,7 @@ struct ActorEntry {
         if (shell) dcp::shell::RestoreClearances(*shell);
         shell.reset();
         resultReady = false;
+        measuring = -1.0f;
     }
     ~ActorEntry() { DetachAll(); }
 
@@ -214,6 +216,13 @@ std::uint64_t FailKey(RE::Actor* actor, std::uint64_t groupKey, int bipedSlot) {
 bool RecentlyFailed(std::uint64_t failKey, Clock::time_point now) {
     auto it = g_failed.find(failKey);
     return it != g_failed.end() && now < it->second.until;
+}
+
+constexpr float kMeasureFor = 3.0f;
+
+bool LaidByPoints(const dcp::Setup& s) {
+    return s.mode != dcp::CapeMode::NoFit && s.fit.points.enabled &&
+           dc::PointWarp::valid(s.fit.points, s.fit.showCollar(), s.fit.showCape());
 }
 
 void RememberFailure(std::uint64_t failKey, bool buildFailed, Clock::time_point now, std::string why) {
@@ -481,6 +490,19 @@ void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
     if (ae.shell && !ae.RefCloak()) dcp::shell::RestoreClearances(*ae.shell);
 
     const auto now = Clock::now();
+    std::shared_ptr<const dc::ArmourSurface> under;
+    bool measuring = false;
+    const bool laid = std::any_of(found.begin(), found.end(), [&](const auto& g) {
+        return LaidByPoints(g.set) && !RecentlyFailed(FailKey(actor, g.key, g.bipedSlot), now) &&
+               std::none_of(ae.cloaks.begin(), ae.cloaks.end(), [&](const auto& c) { return c->groupKey == g.key; });
+    });
+    if (laid) {
+        dcp::shell::MeasureNow(ae.shell, actor, cfg, ae.name, ae.measuring < 0.0f);
+        under = dcp::shell::RestArmour(ae.shell.get(), measuring);
+        ae.measuring = std::max(ae.measuring, 0.0f);
+        if (ae.measuring > kMeasureFor) measuring = false;
+    }
+    if (!laid || under) ae.measuring = -1.0f;
     if (!found.empty()) ae.recoverUntil = {};
     ae.waitingReadback = ae.Recovering();
     if (ae.waitingReadback) anyWaiting = true;
@@ -496,8 +518,13 @@ void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
         }
         const std::uint64_t failKey = FailKey(actor, g.key, g.bipedSlot);
         if (exists || RecentlyFailed(failKey, now)) continue;
+        if (measuring && LaidByPoints(g.set)) {
+            ae.waitingReadback = true;
+            anyWaiting = true;
+            continue;
+        }
         dcp::bridge::AttachStatus st;
-        if (auto inst = dcp::bridge::Attach(actor, g, cfg, st)) {
+        if (auto inst = dcp::bridge::Attach(actor, g, cfg, st, under.get())) {
             ae.cloaks.push_back(std::move(inst));
         } else if (st.waitingReadback) {
             ae.waitingReadback = true;
@@ -532,7 +559,7 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
                 const float dp = Dist(a->GetPosition(), pPos);
 
                 const auto was = g_actors.find(a->GetFormID());
-                const bool held = was != g_actors.end() && !was->second->cloaks.empty();
+                const bool held = was != g_actors.end() && (!was->second->cloaks.empty() || was->second->measuring >= 0.0f);
                 const bool full = held && int(was->second->rank) <= cfg.npcFullRate;
                 if (dp > maxD + (held ? 200.0f : 0.0f)) continue;
 
@@ -715,7 +742,8 @@ void UploadActor(ActorEntry& ae, const dcp::Config& cfg, float& totalStepMs) {
 
     const auto gone = std::erase_if(ae.cloaks, [&](CloakPtr& c) {
         if (!c || !c->replaced) return false;
-        spdlog::info("'{}' of {:08X}: its mesh was replaced, taken over again", c->label, ae.id);
+        spdlog::info("'{}' of {:08X}: {}, taken over again", c->label, ae.id,
+                     c->loose ? "the armour under it is measured" : "its mesh was replaced");
         c->Detach();
         return true;
     });
@@ -799,8 +827,10 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     if (!playerWorkerBusy) g_playerPendingDt = 0.0f;
 
     if (!npcWorkerBusy) ++g_npcTurn;
-    for (auto& [id, ae] : g_actors)
+    for (auto& [id, ae] : g_actors) {
         if (ae && !ae->isPlayer) ae->owed = std::min(ae->owed + dt, 0.05f);
+        if (ae && ae->measuring >= 0.0f) ae->measuring += dt;
+    }
     g_simTime += dt;
 
     float totalStepMs = 0.0f;
@@ -945,6 +975,8 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
 
         bool wantShell = false, wantGear = false, wantGearMove = false, wantFace = false;
         float maxGearOff = 0.0f;
+        bool laid = ae->measuring >= 0.0f;
+        wantShell |= laid;
         for (const auto& c : ae->cloaks) {
             if (!c || !c->ready) continue;
             c->jobParams = dcp::EffectiveSim(cfg, c->setup);
@@ -955,11 +987,18 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
                 maxGearOff = std::max(maxGearOff, c->setup.sim.gearMaxOffset);
             }
             wantFace |= c->setup.sim.faceContacts;
+            laid |= c->fit.points.enabled;
+            wantShell |= c->loose;
         }
         dcp::Config shellCfg = cfg;
         shellCfg.bodyShell = wantShell;
         shellCfg.sim.outerGearSandwich = wantGear;
-        dcp::shell::Maintain(ae->shell, actor, wantShell || wantGear, shellCfg, ae->name);
+        dcp::shell::Maintain(ae->shell, actor, wantShell || wantGear, shellCfg, ae->name, laid);
+
+        bool soon = false;
+        if (const auto worn = laid ? dcp::shell::RestArmour(ae->shell.get(), soon) : nullptr)
+            for (auto& c : ae->cloaks)
+                if (c->ready && c->fit.points.enabled && c->laidOn != worn->shapeAtRest) c->loose = c->replaced = true;
 
         dc::M34 refW{};
         if (!dcp::bridge::LiveRefFrame(*refCloak, refW)) {
@@ -1227,7 +1266,7 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
 }
 
 SKSEPluginInfo(
-    .Version = {1, 28, 0, 0},
+    .Version = {1, 29, 0, 0},
     .Name = "DynamicCloaks",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

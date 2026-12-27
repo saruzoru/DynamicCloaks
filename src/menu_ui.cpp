@@ -136,6 +136,8 @@ struct PointEditor {
     std::vector<Change> undo;
     int button = -1, pressed = -1;
     bool moved = false;
+    bool cape = true;
+    std::optional<dc::PointFit> live;
     ImVec2 origin, last;
     std::string hint;
     Clock::time_point until{};
@@ -1106,9 +1108,9 @@ constexpr float kPi = 3.14159265f;
 constexpr const char* kPointNames[] = {"Inner collar", "Outer collar", "Cape edge"};
 constexpr unsigned kPointColors[] = {Rgb(95, 219, 249), Rgb(255, 190, 74), Rgb(225, 141, 244)};
 constexpr const char* kPointHelp[] = {
-    "Click around the neck opening in order. The loop closes automatically.",
-    "Trace a wider loop around the shoulders, outside the inner collar.",
-    "Click from one shoulder to the other across the back. Include the centre."
+    "Click around the neck opening, in any order.",
+    "Click around the shoulders, outside the neck opening.",
+    "Click across the back, from shoulder to shoulder. The top edge of the cape is pinned there."
 };
 
 bool HasPointInput() {
@@ -1126,9 +1128,24 @@ bool VisibleGroup(const dc::Fitting& fit, int group) {
     return group == 2 ? fit.showCape() : fit.showCollar();
 }
 
+std::shared_ptr<const dc::preview::Frame> LaidBy(const dc::PointFit& points) {
+    if (!s.edit.preview) return nullptr;
+    preview::State state{};
+    std::string why;
+    auto frame = preview::Now(state, why);
+    return frame && state == preview::State::Ready && frame->points == points ? frame : nullptr;
+}
+
+bool Unused(const dc::Fitting& fit, int group, const dc::preview::Frame* frame) {
+    return frame && fit.points.enabled && VisibleGroup(fit, group) && !fit.points.groups[group].empty() && frame->lines[group].empty();
+}
+
 bool ActivePoints(const dc::Fitting& fit) {
-    return fit.points.enabled && fit.points.ready(fit.showCollar(), fit.showCape()) &&
-           dc::PointWarp::valid(fit.points, fit.showCollar(), fit.showCape());
+    if (!fit.points.enabled || !dc::PointWarp::valid(fit.points, fit.showCollar(), fit.showCape())) return false;
+    const auto frame = LaidBy(fit.points);
+    for (int i = 0; i < 3; ++i)
+        if (VisibleGroup(fit, i) && !fit.points.groups[i].empty() && !Unused(fit, i, frame.get())) return true;
+    return false;
 }
 
 void PointHint(std::string message) {
@@ -1157,12 +1174,23 @@ void PointGroup(int group) {
     if (switchAngle) PointCamera(group != 2);
 }
 
+void PickLine(int group) {
+    auto& ed = s.points;
+    if (ed.placing) return PointGroup(group);
+    ed.group = group;
+    ed.selected = ed.button = -1;
+}
+
+void LeaveHiddenLine(const dc::Fitting& fit) {
+    if (!VisibleGroup(fit, s.points.group) && (fit.showCollar() || fit.showCape())) PickLine(fit.showCollar() ? 0 : 2);
+}
+
 void OpenPoints(const dc::Fitting& fit) {
     auto& ed = s.points;
     ed.open = s.fitOpen = true;
     int group = fit.showCollar() ? 0 : 2;
     for (int i = 0; i < 3; ++i)
-        if (VisibleGroup(fit, i) && int(fit.points.groups[i].size()) < dc::PointFit::minimum(i)) {
+        if (VisibleGroup(fit, i) && fit.points.groups[i].empty()) {
             group = i;
             break;
         }
@@ -1175,6 +1203,7 @@ void OpenPoints(const dc::Fitting& fit) {
 void ClosePoints() {
     s.points.open = s.points.placing = false;
     s.points.button = -1;
+    s.points.live.reset();
     s.turnTo.reset();
     s.wheelReady = false;
 }
@@ -1257,16 +1286,17 @@ void PointCanvas(Setup& set, const dc::preview::Frame& frame, dc::preview::View&
     const bool inside = mouse.x >= at.x && mouse.x < at.x + size.x && mouse.y >= at.y && mouse.y < bottom;
     const bool hover = inside && g.hovered(0);
     const float radius = std::max(4.f, Em() * .42f);
-    const auto project = [&](const dc::V3& p, ImVec2& point) {
+
+    const auto project = [&](const dc::V3& p, ImVec2& point, float slack = 2.f) {
         float x{}, y{};
-        if (!dc::preview::ProjectArmour(frame, view, width, height, p, x, y)) return false;
+        if (!dc::preview::ProjectArmour(frame, view, width, height, p, x, y, slack)) return false;
         point = {at.x + x * size.x / float(width), at.y + y * size.y / float(height)};
         return point.y < bottom;
     };
     struct Mark { ImVec2 screen; bool shown = false; };
     std::array<std::array<Mark, dc::PointFit::kLimit>, 3> marks{};
     int nearest = -1;
-    float best = radius * radius * 4.f;
+    float best = radius * radius * 2.25f;
     if (placing) for (int i = 0; i < 3; ++i) {
         if (!VisibleGroup(set.fit, i)) continue;
         for (std::size_t j = 0; j < std::min(groups[i].size(), marks[i].size()); ++j) {
@@ -1296,11 +1326,32 @@ void PointCanvas(Setup& set, const dc::preview::Frame& frame, dc::preview::View&
     const bool moving = placing && ed.button == 0 && ed.moved && ed.pressed >= 0 && ed.pressed < int(group.size());
     const bool add = placing && ed.button == 0 && !ed.moved && ed.pressed < 0 && released;
     dc::V3 hit{};
-    const bool landed = (moving || add) && inside &&
-        dc::preview::PickArmour(frame, view, width, height, (mouse.x - at.x) * float(width) / size.x,
-                                (mouse.y - at.y) * float(height) / size.y, hit);
-    if (moving && landed && ed.pressed < int(dc::PointFit::kLimit))
-        marks[ed.group][ed.pressed] = {mouse, true};
+    const auto pick = [&](float x, float y) {
+        return dc::preview::PickArmour(frame, view, width, height, (x - at.x) * float(width) / size.x,
+                                       (y - at.y) * float(height) / size.y, hit) && dc::PointFit::inBounds(hit);
+    };
+    bool landed = (moving || add) && inside && pick(mouse.x, mouse.y);
+
+    for (int k = 0; (moving || add) && inside && !landed && k < 36; ++k) {
+        const float turn = float(k % 12) * kPi / 6.f, r = radius * float(k / 12 + 1) / 3.f;
+        landed = pick(mouse.x + r * std::cos(turn), mouse.y + r * std::sin(turn));
+    }
+    if (!moving) ed.live.reset();
+    else if (ed.pressed < int(dc::PointFit::kLimit)) {
+        if (landed) {
+            ed.live = set.fit.points;
+            ed.live->enabled = true;
+            ed.live->groups[ed.group][ed.pressed] = hit;
+        } else if (ed.live) {
+            hit = ed.live->groups[ed.group][ed.pressed];
+            landed = true;
+        }
+        if (landed) {
+            auto& m = marks[ed.group][ed.pressed];
+            if (!project(hit, m.screen)) m.screen = mouse;
+            m.shown = true;
+        }
+    }
     if (placing) {
         auto* dl = g.draw();
         g.clip(dl, at, {at.x + size.x, bottom}, true);
@@ -1310,13 +1361,16 @@ void PointCanvas(Setup& set, const dc::preview::Frame& frame, dc::preview::View&
             const auto n = std::min(groups[i].size(), marks[i].size());
             const auto color = kPointColors[i] & (active ? 0xffffffffu : 0x9fffffffu);
             const float stroke = active ? std::max(1.6f, Em() * .14f) : 1.4f;
-            for (std::size_t j = 0; j < n; ++j) {
-                if (!j && (i == 2 || int(n) < dc::PointFit::minimum(i))) continue;
-                const auto& a = marks[i][j ? j - 1 : n - 1];
-                const auto& b = marks[i][j];
-                if (!a.shown || !b.shown) continue;
-                g.line(dl, a.screen, b.screen, Rgb(8, 10, 12, 165), stroke + 2.f);
-                g.line(dl, a.screen, b.screen, color, stroke);
+
+            Mark from;
+            if (n && VisibleGroup(set.fit, i)) for (const dc::V3& p : frame.lines[i]) {
+                Mark to;
+                to.shown = project(p, to.screen, 1.f);
+                if (from.shown && to.shown) {
+                    g.line(dl, from.screen, to.screen, Rgb(8, 10, 12, 165), stroke + 2.f);
+                    g.line(dl, from.screen, to.screen, color, stroke);
+                }
+                from = to;
             }
             for (std::size_t j = 0; j < n; ++j) {
                 const auto& m = marks[i][j];
@@ -1337,18 +1391,19 @@ void PointCanvas(Setup& set, const dc::preview::Frame& frame, dc::preview::View&
         g.unclip(dl);
     }
     if (released && (add || moving)) {
-        if (!landed || !dc::PointFit::inBounds(hit)) PointHint(moving ? "Move cancelled. Release on the armour." : "Click a visible armour surface.");
+        if (!landed) PointHint(moving ? "Move cancelled. Release on the armour." : "Click a visible armour surface.");
         else if (add && int(group.size()) >= int(dc::PointFit::kLimit))
             PointHint("This line has 16 points. Move or remove a point.");
         else {
             auto next = set.fit.points;
-            if (next.empty()) next.enabled = true;
+            next.enabled = true;
             auto& line = next.groups[ed.group];
             if (add) line.push_back(hit);
             else line[ed.pressed] = hit;
             const int selected = add ? int(line.size()) - 1 : ed.pressed;
             PointChange(set, std::move(next), selected);
         }
+        ed.live.reset();
     } else if (ed.button >= 0 && ed.moved && !moving) {
         const float dx = mouse.x - ed.last.x, dy = mouse.y - ed.last.y;
         if (ed.button == 1) {
@@ -1382,6 +1437,7 @@ void AskPreview(const Setup& set) {
     o.hideCollar = set.hideCollar;
     o.tuckUnder = Tucked(set);
     if (fitted) o.fit = set.fit;
+    if (const auto& ed = s.points; fitted && ed.open && ed.placing && ed.button == 0 && ed.live) o.fit.points = *ed.live;
     o.meshSubdivide = std::clamp(set.meshSubdivide, 0, 3);
     o.shell = set.bodyShell;
     o.placing = s.points.open && s.points.placing;
@@ -1395,7 +1451,8 @@ void DrawView(ImVec2 size, Setup& set) {
     g.pos(&at);
     auto& ed = s.points;
     auto& view = ed.open ? ed.camera : s.view;
-    view.armourOnly = ed.open && ed.placing;
+    view.through = ed.open && ed.placing;
+    view.armourOnly = view.through && !ed.cape;
     AskPreview(set);
 
     const bool open = g.beginChild("view", size, 0, 8);
@@ -1428,8 +1485,8 @@ void DrawView(ImVec2 size, Setup& set) {
             std::string why;
             const auto frame = preview::Now(state, why);
             if (state == preview::State::Failed) say = why;
-            else if (!frame || (frame->placementOnly && !view.armourOnly)) say = "Loading preview...";
-            else {
+            else if (!frame) say = "Loading preview...";
+            if (frame) {
                 if (s.turnTo) {
                     constexpr float kTurn = 6.2831853f;
                     const float left = std::remainder(*s.turnTo - view.yaw, kTurn);
@@ -1453,7 +1510,7 @@ void DrawView(ImVec2 size, Setup& set) {
         else if (s.edit.forceGlobal) Write({at.x + m, at.y + m + rh * 2}, size.x - 2 * m, rh, kAmber, "Paused by Force global");
 
         if (ed.open) {
-            const bool twoRows = !ed.placing || WidthOf("BackSideFrontTopReset view") + Em() * 7.5f > size.x - 2 * m;
+            const bool twoRows = !ed.placing || WidthOf("BackSideFrontTopReset viewCape") + Em() * 9.f > size.x - 2 * m;
             const float bottom = end.y - (RowHeight() + m) * (twoRows ? 2.f : 1.f) - m * .5f;
             if (shown && bottom > at.y) {
                 g.setPos(at);
@@ -1471,7 +1528,10 @@ void DrawView(ImVec2 size, Setup& set) {
             if (twoRows) g.setPos({at.x + m, end.y - RowHeight() - m});
             else Next();
             if (Button("Reset view", "Restore the full figure.")) { view = {}; s.turnTo.reset(); }
-            if (!ed.placing) {
+            if (ed.placing) {
+                Next();
+                if (Lit("Cape##placing", ed.cape, "Show the cape while you place points.")) ed.cape = !ed.cape;
+            } else {
                 Next();
                 if (Lit("Run", s.run)) s.run = !s.run;
                 Next();
@@ -1766,11 +1826,8 @@ void PointSwitch(Setup& set) {
     if (!f.showCollar() && !f.showCape()) Colored(kNote, "Both parts are hidden.");
     else if (!enabled) Quiet("Using sliders. Your points are kept.");
     else if (!f.points.ready(f.showCollar(), f.showCape()))
-        Colored(kNote, "Sliders apply until each visible line has enough points.");
-    else if (!ActivePoints(f))
-        Colored(kBad, f.showCollar() && !dc::PointWarp::valid(f.points, true, false)
-                    ? "Using sliders. Keep the inner loop inside the outer loop. Avoid crossing lines."
-                    : "Using sliders. Space the cape points apart from shoulder to shoulder.");
+        Colored(kNote, "Sliders apply until a visible part has a point.");
+    else if (!ActivePoints(f)) Colored(kNote, "Sliders apply: this cape does not have the marked part.");
     else Colored(kGood, ed.open ? "Point fit active for this combo." : "Points control the shape. Turn off to use sliders.");
 }
 
@@ -1779,12 +1836,12 @@ void PointFields(Setup& set, const Fit& base) {
     auto& fit = set.fit;
     const auto& points = fit.points;
     const float width = Width();
-    if (Lit("Place points##armour", ed.placing, "Hide the cloak in the preview and mark the armour.")) {
+    if (Lit("Place points##armour", ed.placing, "Mark the armour. The cape is see-through and follows every point.")) {
         ed.placing = true;
         PointCamera(ed.group != 2);
     }
     Next();
-    if (Lit("Preview fit##cloak", !ed.placing, "Show the fitted cloak. Point editing pauses.") && ed.placing) {
+    if (Lit("Preview fit##cloak", !ed.placing, "Show the finished cloak. Point editing pauses.") && ed.placing) {
         ed.placing = false;
         PointCamera(false);
     }
@@ -1794,9 +1851,10 @@ void PointFields(Setup& set, const Fit& base) {
     else Quiet("Choose a line. Add up to 16 points.");
     const float pad = Em() * 1.35f;
     const float lineWidth = std::min(width * .58f, std::max(WidthOf("Outer collar") + Em() * 2.f, Em() * 7.f));
+    const auto laid = LaidBy(points);
+    bool noCollar = false, noEdge = false;
     for (int i = 0; i < 3; ++i) {
         const int count = int(points.groups[i].size());
-        const int minimum = dc::PointFit::minimum(i);
         const bool visible = VisibleGroup(fit, i);
         const bool picked = ed.placing && i == ed.group && visible;
         ImVec2 start;
@@ -1807,13 +1865,32 @@ void PointFields(Setup& set, const Fit& base) {
             Only on(visible, "Show this part to edit its points.");
             if (Lit(kPointNames[i], picked, kPointHelp[i], {lineWidth, 0.f})) PointGroup(i);
         }
-        const auto text = !visible ? "Hidden" : count < minimum ? std::format("{} of {}", count, minimum) : std::format("{} points", count);
+        const bool unused = Unused(fit, i, laid.get());
+        (i == 2 ? noEdge : noCollar) |= unused;
+        const auto text = !visible ? std::string("Hidden") : count == 1 ? "1 point" : count ? std::format("{} points", count) : "No points";
         Write(start + ImVec2{pad + lineWidth + Em() * .45f, 0}, width - pad - lineWidth - Em() * .45f,
-              RowHeight(), !visible ? kDim : count >= minimum ? kGreen : kAmber, text);
+              RowHeight(), unused ? kAmber : visible && count ? kGreen : kDim, text);
+    }
+    if (noCollar) Colored(kNote, "This cape has no collar above Cape start, so the collar points do nothing. Use Cape edge.");
+    if (noEdge) Colored(kNote, "This cape has no top edge on the back, so the Cape edge points do nothing.");
+    {
+        preview::State state{};
+        std::string why;
+        const auto frame = s.edit.preview ? preview::Now(state, why) : nullptr;
+        Only canStaple(fit.showCape() && frame && !frame->staples.empty(),
+                       !fit.showCape() ? "Show the cape first." : !s.edit.preview ? "Enable the preview first." :
+                       !frame ? "Wait for the preview." : "No armour behind the top edge of the cape.");
+        if (Button("Staple to back", "Pins the top edge of the cape to the back with up to five points. Replaces the Cape edge points and turns on Use points.")) {
+            auto next = points;
+            next.groups[2] = frame->staples;
+            next.enabled = true;
+            PickLine(2);
+            PointChange(set, std::move(next));
+        }
     }
     if (ed.placing && VisibleGroup(fit, ed.group)) {
         Wrapped(kPointHelp[ed.group]);
-        Quiet("Click to add. Drag a point to move it. Click a point to select it.");
+        Quiet("Click to add. Drag a point and the cape follows. Click a point to select it.");
         if (!ed.hint.empty() && Clock::now() < ed.until) Colored(kNote, ed.hint);
     }
     {
@@ -1821,7 +1898,7 @@ void PointFields(Setup& set, const Fit& base) {
         if (Button("Undo##point", "Undo the last point edit, including a cleared line.")) {
             auto change = std::move(ed.undo.back());
             ed.undo.pop_back();
-            PointGroup(change.group);
+            PickLine(change.group);
             ed.selected = change.selected;
             fit.points = std::move(change.previous);
             Draft(ed.pair.first, ed.pair.second, set);
@@ -1860,7 +1937,7 @@ void PointFields(Setup& set, const Fit& base) {
     for (const auto& row : kFit) {
         if (row.unit != Unit::Toggle) continue;
         if (!EditFitRow(row, fit.v[row.slot], base.v[row.slot], "Global", 0.f, immediate)) continue;
-        if (!VisibleGroup(fit, ed.group) && (fit.showCollar() || fit.showCape())) PointGroup(fit.showCollar() ? 0 : 2);
+        LeaveHiddenLine(fit);
         Draft(ed.pair.first, ed.pair.second, set);
     }
     if (ResetButton("points", !points.empty(), "Clear all three lines for this combo. Undo restores them.", "Reset points"))
@@ -2155,7 +2232,7 @@ void DrawSetupFit(const std::string& cape, const std::string& armour, Setup& set
     Title("What still clips");
     {
         Only shape(set.bodyShell, kNeedsShape);
-        dCheck("Hide the cape inside neck and head", p.hideCapeAtNeck, "Parts of the cape are not drawn while they are inside the neck or head.");
+        dCheck("Hide the cape inside neck and head", p.hideCapeAtNeck, "Parts of the cape are not drawn while they are inside the neck or head. Not used for a collar with inner points.");
     }
     dCheck("Close holes in capes", set.closeCapeHoles, "Joins split seams and fills small holes. Leave off for capes torn on purpose.");
     {
@@ -2547,8 +2624,7 @@ void DrawCapes() {
     const float fit = s.fitOpen && canFit ? std::min(Em() * 22.5f, middle * .48f) : 0.0f;
     PointPair(cape, armour);
     if (s.points.open && (!fit || s.editAll || s.edit.forceGlobal || PointRequirement())) ClosePoints();
-    if (s.points.open && !VisibleGroup(n.set.fit, s.points.group) && (n.set.fit.showCollar() || n.set.fit.showCape()))
-        PointGroup(n.set.fit.showCollar() ? 0 : 2);
+    if (s.points.open) LeaveHiddenLine(n.set.fit);
     g.setPos({at.x + left + gap, at.y});
     DrawView({middle - (fit ? fit + gap : 0), view}, n.set);
     if (fit) {

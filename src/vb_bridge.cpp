@@ -652,6 +652,10 @@ static void UpdateIndices(CloakInstance& inst) {
 }
 
 namespace { void UpdateNeckIndices(CloakInstance& inst,bool enabled); }
+
+static bool HidesNeck(const CloakInstance& inst) {
+    return inst.setup.sim.hideCapeAtNeck && !inst.noFit && !inst.fit.drawsNeck();
+}
 static void HoldCut(CloakInstance& inst);
 void CloakInstance::ClearCrossings() {
     contact.crossings.clear();
@@ -1545,7 +1549,7 @@ void SyncCut(CloakInstance& inst, const Config& cfg) {
     if (!cut.cloth.empty()) {
         cut.layered=inst.layered;
         cut.neck.clear();
-        if (inst.setup.sim.hideCapeAtNeck && !inst.noFit) cut.neck=inst.contact.neckHits;
+        if (HidesNeck(inst)) cut.neck=inst.contact.neckHits;
         for (auto& layer:cut.cloth) {
             const auto& ob=*inst.shapes[layer.shapeSlot]->fakePart->bufs[0];
             const auto n=std::size_t(ob.layout.count)*ob.layout.stride;
@@ -1910,7 +1914,7 @@ bool SubdivideAttachedShape(ShapeBridge& sb, dc::ShapeMeshInput& smi, const dc::
     return true;
 }
 
-void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,const std::vector<dc::M34>& refOf) {
+void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,const std::vector<dc::M34>& refOf,const dc::ArmourSurface* under) {
     if (inst.fit.hidesPart()) for (std::size_t i=0;i<inputs.size() && i<inst.shapes.size();++i) {
         auto& heights=inst.shapes[i]->partHeights;
         heights.reserve(inputs[i].pos.size());
@@ -1921,16 +1925,28 @@ void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,co
         for (const auto& p:inputs.front().pos) inst.collarZ.push_back(p.z);
     }
     const bool seat = inst.tuckUnder && !inst.fit.showCollar();
-    if (inputs.empty() || refOf.size()!=inputs.size() || (!inst.fit.transforms() && !seat)) return;
-    const float hem = dc::Fitting::hemZ(inputs.front().pos);
+    if (inputs.empty() || refOf.size()!=inputs.size()) return;
     dc::PointWarp warp;
-    if (inst.fit.points.enabled)
-        warp.build(inst.fit.points, inputs.front().pos, inst.fit.collarStart(), inst.fit.showCollar(), inst.fit.showCape());
+    if (inst.fit.points.enabled) {
+        const auto faces = under ? under->facesFor(inst.refAlign, inst.tuckUnder) : dc::ArmourFaces{};
+        warp.build(inst.fit.points, inputs.front().pos, inputs.front().indices, inst.fit.collarStart(),
+                   inst.fit.showCollar(), inst.fit.showCape(), &faces);
+        if (warp.active()) {
+            warp.fasten(inputs.front());
+            inst.loose = !under || !under->faces;
+            inst.laidOn = inst.loose ? 0 : under->shapeAtRest;
+        } else {
+            inst.fit.points.enabled = false;
+            spdlog::info("'{}': has no part its points belong to, the sliders apply",inst.label);
+        }
+    }
+    if (!inst.fit.transforms() && !seat) return;
+    const float hem = dc::Fitting::hemZ(inputs.front().pos);
     for (std::size_t si=0;si<inputs.size();++si) {
         auto& mesh=inputs[si];
         dc::M34 back{};
         if (dc::invertAffine(refOf[si],back)) {
-            auto* points=seat && si<inst.shapes.size() && inst.shapes[si] ? &inst.shapes[si]->tuckPoints : nullptr;
+            auto* points=seat && !warp.edge() && si<inst.shapes.size() && inst.shapes[si] ? &inst.shapes[si]->tuckPoints : nullptr;
             if (points) { points->clear(); points->reserve(mesh.pos.size()); }
             for (std::size_t v=0;v<mesh.pos.size();++v) {
                 const auto to=inst.fit.points.enabled ? warp.at(mesh.pos[v]) : inst.fit.at(mesh.pos[v],hem);
@@ -2289,7 +2305,8 @@ std::uint64_t HashVec(std::uint64_t h, const std::vector<T>& v) {
     return HashBytes(h, v.data(), v.size() * sizeof(T));
 }
 
-static_assert(sizeof(dc::V3) == 12 && sizeof(dc::BoneSkin4) == 24, "no padding may enter the mesh hash");
+static_assert(sizeof(dc::V3) == 12 && sizeof(dc::BoneSkin4) == 24 && sizeof(dc::Rivet) == 20 && sizeof(dc::RivetShare) == 48,
+              "no padding may enter the mesh hash");
 
 std::uint64_t HashInputs(const std::vector<dc::ShapeMeshInput>& in) {
     std::uint64_t h = 0x243f6a8885a308d3ull ^ in.size();
@@ -2309,6 +2326,13 @@ std::uint64_t HashInputs(const std::vector<dc::ShapeMeshInput>& in) {
         }
         h = HashVec(h, s.indices);
         if (!s.hideVertex.empty()) h = HashVec(h, s.hideVertex);
+        if (!s.staple.empty()) {
+            h = HashVec(h, s.staple);
+            h = HashVec(h, s.rivets);
+            h = HashVec(h, s.shares);
+            h = HashVec(h, s.above);
+            h = HashBytes(h, &s.fastBack, 1);
+        }
         const std::uint8_t twoSided = s.twoSided;
         h = HashBytes(h, &twoSided, 1);
     }
@@ -2571,7 +2595,7 @@ void ReadShape(RE::BSTriShape* shape, const VbLayout& lay, const std::uint8_t* b
 }
 
 std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup& group, const Config& cfg,
-                                      AttachStatus& status) {
+                                      AttachStatus& status, const dc::ArmourSurface* under) {
     status = AttachStatus{};
     bool& waitingReadback = status.waitingReadback;
     const auto tRead = std::chrono::steady_clock::now();
@@ -2961,7 +2985,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
             continue;
         }
 
-        if (meshInputs.empty() && ((!inst->noFit && inst->setup.sim.hideCapeAtNeck) || inst->setup.closeCapeHoles)) {
+        if (meshInputs.empty() && (HidesNeck(*inst) || inst->setup.closeCapeHoles)) {
             PrepareCapeIndices(*sb,dev,inst->setup.closeCapeHoles && !group.builtIn && complete ? &smi : nullptr);
             if (inst->setup.closeCapeHoles && cfg.logVerbose)
                 spdlog::info("'{}': added {} cape triangles",smi.name,sb->patches.size()/3);
@@ -3014,7 +3038,8 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
                                        si < inst->manualSkin.size() ? &inst->manualSkin[si] : nullptr);
             }
         }
-        ApplyFitting(*inst,meshInputs,refOf);
+        ApplyFitting(*inst,meshInputs,refOf,under);
+        inst->readMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tRead).count();
         inst->authoredSkin=meshInputs.front().skinPos;
         if (inst->maskBody && inst->manualSkin.empty()) {
             inst->originalSkin=meshInputs.front().skinPos;
@@ -3043,7 +3068,8 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
                                        inst->setup.meshSubdivide, inst->fur, nullptr);
             }
         }
-        ApplyFitting(*inst,meshInputs,refOf);
+        ApplyFitting(*inst,meshInputs,refOf,under);
+        if (inst->fit.points.enabled) inst->authoredSkin=meshInputs.front().skinPos;
     }
     if (inst->fit.hidesPart() || ((inst->hideCape || inst->setup.hideCollar || inst->tuckUnder) && !inst->painted)) {
         bool ok=true;
@@ -3602,17 +3628,20 @@ void StepCloak(CloakInstance& inst, float dt, const dc::FrameInput& inWorn, cons
         pp = &heavy;
     }
     const dc::SimParams& p = *pp;
-    if (inst.rigMode) inst.rig.step(dt, in, p, inst.lastStats);
-    else if (inst.sheetMode) inst.sheet.step(dt, in, p, inst.lastStats);
-    else inst.sim.step(dt, in, p, inst.lastStats);
     auto& contact = inst.contact;
+    contact.tuckUnder=inst.tuckUnder && !inst.noFit;
+    const bool onTorso=!inst.shapes.empty() && inst.shapes[0] && inst.shapes[0]->driveBoneNode.get()==inst.spine2Node.get();
+
+    const auto* carry=onTorso && !inner && inst.mesh && !inst.rigMode ? contact.carry(*inst.mesh,in,p) : nullptr;
+    if (inst.rigMode) inst.rig.step(dt, in, p, inst.lastStats);
+    else if (inst.sheetMode) inst.sheet.step(dt, in, p, inst.lastStats, carry);
+    else inst.sim.step(dt, in, p, inst.lastStats, carry);
     const bool cutting=!inWorn.reattaching && (pWorn.hideClippingArmor || inst.hideCape || inst.setup.hideCollar || inst.tuckUnder) && inst.cutBody && !inst.painted && inWorn.armour && inWorn.hasShell && inst.mesh &&
         !inst.rigMode && !inst.shapes.empty() && inst.shapes[0] && inst.cutRefused!=inWorn.armour &&
         inst.cutLost<=kCutTries;
     contact.keepDrawn=cutting;
-    contact.tuckUnder=inst.tuckUnder && !inst.noFit;
     const bool masking=!inWorn.reattaching && (!cutting || !inst.cutLeft.empty()) && p.hideClippingArmor && inst.hide==HideMode::All && inst.maskBody && !inst.painted && !inst.fit.hidesPart() && in.armour && in.hasShell;
-    const bool neck=p.hideCapeAtNeck && in.hasShell;
+    const bool neck=p.hideCapeAtNeck && in.hasShell && !inst.fit.drawsNeck();
     const bool layers=p.faceContacts && (capture || inner);
     inst.layered=layers && inner;
     if (inst.rigMode || !inst.mesh || (!p.faceContacts && !masking && !neck) || (!in.armour && !in.hipGearCount && !neck && !layers)) {
@@ -3623,7 +3652,8 @@ void StepCloak(CloakInstance& inst, float dt, const dc::FrameInput& inWorn, cons
     const auto start = std::chrono::steady_clock::now();
     if (inst.sheetMode) inst.sheet.writeLocal(contact.pos, contact.normal);
     else inst.sim.writeLocal(in.spine2World, in.cameraDist, p, contact.pos, contact.normal);
-    const bool wrapped=!inst.originalSkin.empty() && !inst.shapes.empty() && inst.shapes.front() &&
+    const bool wrapped=inst.fit.points.enabled && !inst.manualSkin.empty() ? !inst.sheetMode :
+        !inst.originalSkin.empty() && !inst.shapes.empty() && inst.shapes.front() &&
         (!inst.sheetMode || inst.shapes.front()->wrapsChest);
     contact.fitCollar=false;
     contact.rise=inst.sheetMode ? inst.sheet.grid().rise() : 0.0f;
@@ -3637,8 +3667,7 @@ void StepCloak(CloakInstance& inst, float dt, const dc::FrameInput& inWorn, cons
             contact.fitCollar=inst.sheetMode && !wrapped && (!in.manualFit || inst.refitSculpt);
         }
     }
-    const bool guard=p.faceContacts && ((in.armour && in.hasShell) || layers) && (inst.sheetMode || wrapped) &&
-        !inst.shapes.empty() && inst.shapes[0] && inst.shapes[0]->driveBoneNode.get()==inst.spine2Node.get();
+    const bool guard=p.faceContacts && ((in.armour && in.hasShell) || layers) && (inst.sheetMode || wrapped) && onTorso;
     if ((masking || guard || neck) && !inst.shapes.empty() && inst.shapes[0]) {
         const dc::MaskPose draw{inst.shapes[0]->mvSkin,!inst.manualSkin.empty() && !contact.fitCollar ? &inst.manualSkin[0] :
             wrapped ? &inst.originalSkin : !inst.sheetMode && inst.cutSkin.size()==inst.shapes[0]->mvSkin.size() ? &inst.cutSkin : nullptr,guard,neck,masking,
@@ -3862,7 +3891,7 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
         if (sb.capeLayout && sb.linkedDraw && paired()) continue;
         if (sb.capeLayout && sb.capeLayout->split()) {
             static const std::vector<fits::U> none;
-            const bool neck=sb.linkedDraw && inst.setup.sim.hideCapeAtNeck && inst.setup.bodyShell && !inst.noFit;
+            const bool neck=sb.linkedDraw && HidesNeck(inst) && inst.setup.bodyShell;
             if (ShowParts(sb,neck ? inst.contact.neckHits : none,inst.layered,false)) continue;
         }
         if (direct) {
@@ -3878,7 +3907,7 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
     }
     SyncCut(inst,cfg);
     SyncMasks(inst,cfg);
-    if (!paired()) UpdateNeckIndices(inst,inst.setup.sim.hideCapeAtNeck && inst.setup.bodyShell && !inst.noFit);
+    if (!paired()) UpdateNeckIndices(inst,HidesNeck(inst) && inst.setup.bodyShell);
 }
 
 void UpdateWetLook(CloakInstance& inst, float wetness, const Config& cfg) {

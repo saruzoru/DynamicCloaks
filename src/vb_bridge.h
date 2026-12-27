@@ -69,6 +69,8 @@ struct CloakInstance {
     bool origHadSMP = false;
     bool ready = false;
     bool replaced = false;
+    bool loose = false;
+    std::uint64_t laidOn = 0;
     bool failed = false;
     std::string failReason;
 
@@ -125,7 +127,7 @@ enum class AttachState {
 };
 
 std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup& group, const Config& cfg,
-                                      AttachStatus& status);
+                                      AttachStatus& status, const dc::ArmourSurface* under = nullptr);
 
 AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reason);
 

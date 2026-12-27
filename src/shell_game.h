@@ -15,7 +15,11 @@ struct ActorShell;
 struct ActorShellDeleter { void operator()(ActorShell* a) const; };
 using ActorShellPtr = std::unique_ptr<ActorShell, ActorShellDeleter>;
 
-void Maintain(ActorShellPtr& a, RE::Actor* actor, bool on, const Config& cfg, const std::string& label);
+void Maintain(ActorShellPtr& a, RE::Actor* actor, bool on, const Config& cfg, const std::string& label, bool rest = false);
+
+void MeasureNow(ActorShellPtr& a, RE::Actor* actor, const Config& cfg, const std::string& label, bool first);
+
+std::shared_ptr<const dc::ArmourSurface> RestArmour(const ActorShell* a, bool& soon);
 
 std::shared_ptr<const dc::TorsoShell> Current(const ActorShell& a);
 

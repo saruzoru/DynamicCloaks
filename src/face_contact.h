@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 #pragma once
+#include "armour_faces.h"
 #include "rig_sim.h"
 #include "cloth_sim.h"
 #include <array>
@@ -39,6 +40,15 @@ struct ArmourSurface {
         std::uint32_t vertex=0;
     };
     std::vector<Point> points;
+
+    std::shared_ptr<const ArmourFaces> faces;
+    M34 restTurn{};
+    std::uint64_t shapeAtRest=0;
+
+    ArmourFaces facesFor(const M34& refAlign,bool underPlates) const {
+        M34 back;
+        return faces && invertAffine(restTurn,back) ? faces->seen(refAlign.mul(back),underPlates) : ArmourFaces{};
+    }
     std::vector<std::uint32_t> indices, skirtIndices, peltIndices;
     std::vector<std::uint8_t> physics;
     struct ShoulderPad { float inner=100.f, outer=0.f; };
@@ -172,6 +182,12 @@ struct FaceContact {
     bool keepDrawn=false;
     bool tuckUnder=false;
 
+    struct Seat { std::array<unsigned,3> at{}; float b=0.f,c=0.f; V3 rest{}; bool on=false; };
+    std::vector<Seat> seats;
+    std::weak_ptr<const ArmourSurface> seatOf;
+    std::vector<unsigned char> gripped;
+    std::vector<float> carried;
+
     struct RigidMap {
         std::weak_ptr<const ArmourSurface> surface;
         std::vector<V3> bind;
@@ -191,7 +207,7 @@ struct FaceContact {
     std::vector<V3> lastPelt;
     std::vector<std::uint64_t> neckHits;
     std::vector<unsigned char> neckState;
-    void resetDraw() { rigid.surface.reset(); drawEdges.clear(); drawWeld.clear(); drawFresh=false; lastPelt.clear(); drawShift.clear(); drawTurn.clear(); turnRoot.clear(); turnSide.clear(); previousFit.clear(); poseSamples.clear(); warmStart.clear(); shoulderRest.clear(); neckState.clear(); neckHits.clear(); collarLag.clear(); drapeLift.clear(); gearRooms.clear(); landShift.clear(); }
+    void resetDraw() { rigid.surface.reset(); dropSeats(); drawEdges.clear(); drawWeld.clear(); drawFresh=false; lastPelt.clear(); drawShift.clear(); drawTurn.clear(); turnRoot.clear(); turnSide.clear(); previousFit.clear(); poseSamples.clear(); warmStart.clear(); shoulderRest.clear(); neckState.clear(); neckHits.clear(); collarLag.clear(); drapeLift.clear(); gearRooms.clear(); landShift.clear(); }
     std::vector<float> lift, need, beltLift, beltNeed;
     std::vector<V3> pos, normal;
     std::uint32_t shellId = 0;
@@ -226,6 +242,15 @@ struct FaceContact {
     bool lastAvoid=false;
     bool active = false, collarActive = false;
     void clear() { resetDraw(); crossings.clear(); drawn.clear(); reuseTime=1.f; tuck[0]=tuck[1]=0; lift.clear(); beltLift.clear(); beltNeed.clear(); collarOffset.clear(); drape.clear(); livePin.clear(); active = collarActive = false; }
+
+    void reshape(const std::vector<V3>& move);
+
+    bool seat(const ClothMesh& mesh, const FrameInput& in);
+    void dropSeats() { seats.clear(); seatOf.reset(); gripped.clear(); carried.clear(); }
+
+    const std::vector<float>* carry(const ClothMesh& mesh, const FrameInput& in, const SimParams& p) {
+        return p.faceContacts && in.hasShell && in.boneMats && seat(mesh, in) ? &carried : nullptr;
+    }
     void solve(const ClothMesh& mesh, const FrameInput& in, const SimParams& p, float dt, StepStats& stats, const MaskPose* draw=nullptr);
 
     void restGear(const FrameInput& in, const SimParams& p, StepStats& stats) const;

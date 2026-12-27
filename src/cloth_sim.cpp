@@ -193,7 +193,18 @@ void ClothSim::reset(const M34& spine2World) {
     std::fill(contactMask_.begin(), contactMask_.end(), std::uint8_t(0));
 }
 
-void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepStats& stats) {
+void ClothSim::hang(const M34& spine2World, const std::vector<V3>& off) {
+    if (!init_ || !mesh_ || off.size() != pos_.size()) return;
+    for (std::size_t i = 0; i < off.size(); ++i) {
+        if (mesh_->freeWeight[i] <= 0.0f || !finite(off[i])) continue;
+        pos_[i] = mesh_->restPos[i] + off[i];
+        prevStepPos_[i] = oldPos_[i] = pos_[i];
+        worldPos_[i] = spine2World.point(pos_[i]);
+    }
+    mesh_->computeProxyNormals(pos_, norm_);
+}
+
+void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepStats& stats, const std::vector<float>* carried) {
     SimParams p = pIn;
     p.bendStiffness = std::max(p.bendStiffness, 0.25f);
     p.damping = std::max(p.damping, 1.6f);
@@ -364,6 +375,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
     }
     const auto& invMass = p.steadyShoulders ? steadyMass_ : mesh_->invMass;
     const bool useLiveBones = mesh_->hasLiveSkin && in.boneMats && in.boneMatCount > 0;
+    if (carried && carried->size() != n) carried = nullptr;
     for (std::size_t i = 0; i < n; ++i) {
         if (invMass[i] > 0.0f) continue;
         pinPrev_[i] = pinCur_[i];
@@ -379,7 +391,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
             }
             if (wSum > 0.01f) {
                 const V3 l = invRef.point(acc * (1.0f / wSum));
-                if (finite(l)) target = l;
+                if (finite(l)) target = carried ? l + (target - l) * (*carried)[i] : l;
             }
         }
         pinCur_[i] = target;

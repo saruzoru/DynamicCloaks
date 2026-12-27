@@ -120,8 +120,8 @@ dc::Fitting ParseFitting(const std::string& text, bool paired = false) {
             else if (key == "neckboth") { fit.v[dc::Fitting::NeckBothX] = val; fit.v[dc::Fitting::NeckBothY] = val; }
         }
     }
-    if (paired && points.valid) fit.points = std::move(points.fit);
     fit.clean();
+    if (paired) fit.points = dc::takePoints(points, fit.showCollar(), fit.showCape());
     return fit;
 }
 
@@ -130,7 +130,7 @@ std::string FittingText(const dc::Fitting& fit) {
     for (int i = 0; i < dc::Fitting::Count; ++i)
         if (fit.v[i] != dc::Fitting::kValues[i].def)
             out += std::format("{}{}={:.4g}", out.empty() ? "" : " ", dc::Fitting::kValues[i].key, fit.v[i]);
-    dc::appendPoints(out, fit.points);
+    dc::appendPoints(out, fit.points, fit.showCollar(), fit.showCape());
     return out.empty() ? "as made" : out;
 }
 

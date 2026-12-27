@@ -14,6 +14,7 @@ struct PointReader {
     PointFit fit;
     unsigned seen = 0;
     bool valid = true;
+    bool few = false;
     bool consume(std::string_view key, std::string_view data) {
         int i = 0;
         while (i < 3 && key != pointKeys[i]) ++i;
@@ -21,8 +22,9 @@ struct PointReader {
         if (seen & (1u << i)) valid = false;
         seen |= 1u << i;
         if (i == 3) {
-            if (data != "1" && data != "0") valid = false;
-            fit.enabled = data == "1";
+            if (data != "2" && data != "1" && data != "0") valid = false;
+            few = data == "2";
+            fit.enabled = few || data == "1";
             return true;
         }
         auto& g = fit.groups[i];
@@ -46,13 +48,19 @@ struct PointReader {
     }
 };
 
-inline void appendPoints(std::string& out, const PointFit& f) {
+inline PointFit takePoints(PointReader& read, bool showCollar, bool showCape) {
+    if (!read.valid) return {};
+    if (!read.few && !read.fit.full(showCollar, showCape)) read.fit.enabled = false;
+    return std::move(read.fit);
+}
+
+inline void appendPoints(std::string& out, const PointFit& f, bool showCollar, bool showCape) {
     const auto key = [&](std::string_view name) {
         if (!out.empty()) out += ' ';
         out += name;
         out += '=';
     };
-    if (f.enabled) { key("pointmode"); out += '1'; }
+    if (f.enabled) { key("pointmode"); out += f.full(showCollar, showCape) ? '1' : '2'; }
     for (int i = 0; i < 3; ++i) {
         if (f.groups[i].empty()) continue;
         key(pointKeys[i]);

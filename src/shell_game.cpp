@@ -42,12 +42,14 @@ constexpr int kLimbEnd[kLimbParts] = {2, 3, 8, 9, 6, 7, 10, 11};
 constexpr int kSpine2 = 3;
 
 constexpr std::size_t kFrameBudget = 256 * 1024;
+constexpr std::size_t kHurryBudget = 1024 * 1024;
 constexpr std::size_t kMaxGatherBytes = 48u << 20;
 constexpr std::size_t kMaxShapes = 64;
 constexpr std::uint32_t kNoSkin = 0xFFFFFFFFu;
 constexpr auto kWatchEvery = std::chrono::milliseconds(600);
 constexpr auto kWatchSoon = std::chrono::milliseconds(150);
 constexpr auto kDebounce = std::chrono::milliseconds(300);
+constexpr auto kHurryDebounce = std::chrono::milliseconds(80);
 constexpr auto kScanEvery = std::chrono::seconds(2);
 constexpr float kGearReach = 48.0f;
 constexpr std::size_t kMaxExtraGear = 16;
@@ -253,6 +255,7 @@ struct ShapeCopy {
 
         bool sim = false, pelt = false, skirt = false;
         std::string name, parentName;
+        std::uintptr_t node = 0;
         bool arm = false;
         dc::M34 s2b{};
         std::vector<std::pair<std::uint16_t, float>> weights;
@@ -275,6 +278,7 @@ struct BakeJob {
     std::uint64_t fingerprint = 0, body = 0;
     std::shared_ptr<dc::ArmourSurface> surface = std::make_shared<dc::ArmourSurface>();
     bool hasBind = false;
+    bool rest = false;
     dc::M34 bind[kBones]{};
     std::vector<ShapeCopy> shapes;
     std::shared_ptr<const dc::TorsoShell> shell;
@@ -340,19 +344,41 @@ void RunBake(BakeJob& job) {
         return;
     }
 
-    std::vector<dc::V3> shoulderBind;
-    for (const auto& sc : job.shapes) {
-        dc::M34 align{};
-        bool hasAlign = false;
+    const auto alignOf = [&](const ShapeCopy& sc, dc::M34& align) {
         for (int a : kAlign) {
+            bool good = false;
             for (const auto& br : sc.bones) {
                 if (br.torso == a) {
                     align = in.bind[a].mul(br.s2b);
-                    hasAlign = dc::finiteM(align);
+                    good = dc::finiteM(align);
                     break;
                 }
             }
-            if (hasAlign) break;
+            if (good) return true;
+        }
+        return false;
+    };
+
+    std::unordered_map<std::uintptr_t, dc::M34> restBone;
+    std::vector<dc::V3> restPos;
+    if (job.rest) for (const auto& sc : job.shapes) {
+        dc::M34 align{}, inv{};
+        if (!alignOf(sc, align)) continue;
+        for (const auto& br : sc.bones)
+            if (br.node && dc::invertAffine(br.s2b, inv)) restBone.try_emplace(br.node, align.mul(inv));
+    }
+
+    std::vector<dc::V3> shoulderBind;
+    for (const auto& sc : job.shapes) {
+        dc::M34 align{};
+        const bool hasAlign = alignOf(sc, align);
+        dc::M34 atRest = align;
+        bool hasRest = hasAlign;
+        if (job.rest && !hasAlign) for (const auto& br : sc.bones) {
+            const auto known = restBone.find(br.node);
+            if (known == restBone.end()) continue;
+            atRest = known->second.mul(br.s2b);
+            if ((hasRest = dc::finiteM(atRest))) break;
         }
 
         if (!hasAlign && !sc.skirt && !sc.shoulder && !sc.moving &&
@@ -476,6 +502,8 @@ void RunBake(BakeJob& job) {
                             if (remap[v]==UINT32_MAX) {
                                 remap[v]=std::uint32_t(surface.points.size());
                                 shoulderBind.push_back(hasAlign ? pos[v]-upper : dc::V3{});
+                                if (job.rest) restPos.push_back(hasAlign ? pos[v]-upper : !hasRest ? dc::V3{} :
+                                    atRest.point(DecodePos(blk.bytes.data()+std::size_t(v)*blk.lay.stride,blk.lay.posFloat))-upper);
                                 surface.points.push_back({DecodePos(blk.bytes.data()+std::size_t(v)*blk.lay.stride,
                                                                     blk.lay.posFloat),surfaceSkin[v],sc.maskShape,v});
                             }
@@ -600,6 +628,24 @@ void RunBake(BakeJob& job) {
     }
 
     job.surface->findShoulderFeatures(shoulderBind);
+    if (job.rest) {
+        auto faces = std::make_shared<dc::ArmourFaces>();
+        const auto& plates = job.surface->shoulder;
+        faces->add(restPos, job.surface->indices, 0, plates);
+        faces->add(restPos, job.surface->peltIndices, std::uint32_t(job.surface->indices.size() / 3), plates);
+        faces->finish();
+        job.surface->faces = std::move(faces);
+        job.surface->restTurn = in.bind[kSpine2];
+        for (auto& row : job.surface->restTurn.m) row[3] = 0.f;
+
+        std::uint64_t sum = 1;
+        for (const auto& p : restPos) {
+            if (!dc::finite(p) || std::abs(p.x) > (p.z > 6.f ? 26.f : 16.f) || p.z < -30.f || p.z > 40.f || std::abs(p.y) > 60.f) continue;
+            const auto step = [](float v) { return std::uint64_t(std::int64_t(std::lround(v * 32.f)) + 4096); };
+            sum += Mix(Mix(14695981039346656037ull, step(p.x) << 32 | step(p.y)), step(p.z));
+        }
+        job.surface->shapeAtRest = sum;
+    }
 
     for (int k = 0; k < 4; ++k) {
         if (job.legR[4 + k] > 0.0f) in.bindLimbs.push_back({job.armA[k], job.armB[k], std::min(12.f,job.legR[4 + k]), dc::kColArm});
@@ -961,6 +1007,7 @@ struct ActorShell {
     const RE::NiAVObject* watchedBody=nullptr;
     std::uint64_t measuredBody=0, wantedShape=0;
     std::uint64_t bodyWant = 0, bodyFp = 0;
+    bool rest = false;
     Clock::time_point fpAt{}, nextWatch{}, nextScan{};
     std::shared_ptr<const dc::TorsoShell> shell;
     std::shared_ptr<BakeJob> job;
@@ -1157,6 +1204,7 @@ void BeginGather(ActorShell& a, RE::Actor* actor, const Config& cfg) {
     g->job = std::make_shared<BakeJob>();
     g->job->fingerprint=g->fp;
     g->job->body=a.bodyWant;
+    g->job->rest=a.rest;
     if (const Rest* r = SkeletonRest(actor); r && r->ok) {
         g->job->hasBind = true;
         for (int b = 0; b < kBones; ++b) g->job->bind[b] = r->bind[b];
@@ -1190,10 +1238,10 @@ void BeginGather(ActorShell& a, RE::Actor* actor, const Config& cfg) {
     a.gather = std::move(g);
 }
 
-bool GatherSlice(ActorShell& a) {
+bool GatherSlice(ActorShell& a, std::size_t budget = kFrameBudget) {
     auto& g = *a.gather;
     std::size_t frameBytes = 0;
-    while (g.idx < g.list.size() && frameBytes < kFrameBudget && g.bytes < kMaxGatherBytes) {
+    while (g.idx < g.list.size() && frameBytes < budget && g.bytes < kMaxGatherBytes) {
         auto* tri = g.list[g.idx++].get();
         if (!tri) continue;
         auto* skin = tri->GetGeometryRuntimeData().skinInstance.get();
@@ -1249,6 +1297,7 @@ bool GatherSlice(ActorShell& a) {
                 if (low.find(aw) != std::string::npos) { sc.bones[b].arm = true; break; }
             }
             sc.bones[b].s2b = ToM34(sdata->GetBoneDataSkinToBone(b));
+            sc.bones[b].node = *nm ? reinterpret_cast<std::uintptr_t>(nm) : 0;
 
             const auto* bvd = sc.bones[b].arm && sdata->GetBoneDataAddress(0) ? sdata->GetBoneDataBoneVertData(b) : nullptr;
             if (bvd) {
@@ -1484,12 +1533,9 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
 
 }
 
-void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, const std::string& label) {
-    if (!on || !actor) {
-        if (ap) ap.reset();
-        return;
-    }
-    const auto now = Clock::now();
+namespace {
+bool Measure(ActorShellPtr& ap, RE::Actor* actor, const Config& cfg, const std::string& label, bool rest, bool hurry,
+             Clock::time_point now) {
     if (!ap) {
         ap.reset(new ActorShell());
         ap->id = actor->GetFormID();
@@ -1497,22 +1543,26 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
         ap->fpAt = now;
     }
     ActorShell& a = *ap;
+    if (rest && !a.rest) {
+        a.rest = true;
+        a.nextWatch = {};
+    }
     auto* root = actor->Get3D(false);
     if (root != a.root.get()) NewRoot(a, root);
-    if (!root || !a.bonesFound) return;
+    if (!root || !a.bonesFound) return false;
 
     const bool completed=a.job && a.job->done.load(std::memory_order_acquire);
     const auto& biped=actor->GetBiped(false);
     const auto* body=biped ? biped->objects[RE::BIPED_OBJECT::kBody].partClone.get() : nullptr;
     if (cfg.bodyShell && (completed || now>=a.nextWatch || a.watchedBody!=body)) {
         a.watchedBody=body;
-        const auto fp=Fingerprint(actor,cfg,a.bodyWant,a.wantedShape);
+        const auto fp=Mix(Fingerprint(actor,cfg,a.bodyWant,a.wantedShape),a.rest ? 1u : 0u);
         if (fp!=a.fpWant) {
             a.fpWant=fp;
             a.fpAt=now;
             a.gather.reset();
         }
-        a.nextWatch=now+(a.fpWant!=a.shellFp && !a.job ? kWatchSoon : kWatchEvery);
+        a.nextWatch=now+(hurry ? kHurryDebounce : a.fpWant!=a.shellFp && !a.job ? kWatchSoon : kWatchEvery);
     }
     if (completed) {
         auto j = std::move(a.job);
@@ -1559,7 +1609,7 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
     if (cfg.bodyShell) {
         const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
         if (a.gather) {
-            if (GatherSlice(a)) {
+            if (GatherSlice(a, hurry ? kHurryBudget : kFrameBudget)) {
                 auto g = std::move(a.gather);
                 if (!g->job->shapes.empty()) {
                     a.pending=std::move(g->joints);
@@ -1573,7 +1623,8 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
                     a.surface.reset();
                 }
             }
-        } else if (changed && !a.job && ((a.wantedShape && a.wantedShape==a.measuredBody) || now - a.fpAt >= kDebounce)) {
+        } else if (changed && !a.job && ((a.wantedShape && a.wantedShape==a.measuredBody) ||
+                                         now - a.fpAt >= (hurry ? kHurryDebounce : kDebounce))) {
             BeginGather(a, actor, cfg);
         }
     } else {
@@ -1590,7 +1641,18 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
         a.flapNodes.clear();
         a.flapRoot = nullptr;
     }
+    return true;
+}
+}
 
+void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, const std::string& label, bool rest) {
+    if (!on || !actor) {
+        if (ap) ap.reset();
+        return;
+    }
+    const auto now = Clock::now();
+    if (!Measure(ap, actor, cfg, label, rest, false, now)) return;
+    ActorShell& a = *ap;
     if (cfg.sim.outerGearSandwich) {
         const bool riding=actor->IsOnMount();
         const bool changing=actor->GetActorRuntimeData().boolFlags.any(RE::Actor::BOOL_FLAGS::kGettingOnOffMount);
@@ -1605,7 +1667,26 @@ void Maintain(ActorShellPtr& ap, RE::Actor* actor, bool on, const Config& cfg, c
     }
 }
 
+void MeasureNow(ActorShellPtr& a, RE::Actor* actor, const Config& cfg, const std::string& label, bool first) {
+    if (!actor) return;
+    auto measure = cfg;
+    measure.bodyShell = true;
+    if (first && a) a->nextWatch = {};
+    Measure(a, actor, measure, label, true, true, Clock::now());
+}
+
 std::shared_ptr<const dc::TorsoShell> Current(const ActorShell& a) { return a.shell; }
+
+std::shared_ptr<const dc::ArmourSurface> RestArmour(const ActorShell* a, bool& soon) {
+    soon = false;
+    if (!a || !a->root || !a->bonesFound) return nullptr;
+
+    const bool worn = a->fpWant && (a->shellFp == a->fpWant || a->bodyFp == a->bodyWant ||
+                                    (a->wantedShape && a->wantedShape == a->measuredBody));
+    if (worn && a->surface && a->surface->faces) return a->surface;
+    soon = !a->fpWant || a->fpWant != a->failFp;
+    return nullptr;
+}
 
 void FlapColliders(ActorShell& a, std::vector<dc::Capsule>& out) {
     if (!a.shell || a.flaps.empty() || !a.root) return;
@@ -1998,7 +2079,7 @@ std::function<void(dc::preview::Armour&)> ReadPreviewShell(const std::vector<RE:
     a.gather = std::make_unique<ActorShell::Gather>();
     auto& g = *a.gather;
     auto job = g.job = std::make_shared<BakeJob>();
-    job->hasBind = true;
+    job->hasBind = job->rest = true;
     for (int b = 0; b < kBones; ++b) job->bind[b] = bind[b];
     g.list = shapes;
     for (const auto& s : worn) if (ArmourNotSkin(s.get())) g.maskShapes.push_back(s.get());

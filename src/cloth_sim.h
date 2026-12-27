@@ -185,7 +185,9 @@ public:
     bool init(const ClothMesh* mesh);
     void reset(const M34& spine2World);
 
-    void step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats);
+    void hang(const M34& spine2World, const std::vector<V3>& off);
+
+    void step(float dt, const FrameInput& in, const SimParams& p, StepStats& stats, const std::vector<float>* carried = nullptr);
 
     void resync() { resync_ = true; }
 

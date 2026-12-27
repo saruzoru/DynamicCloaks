@@ -43,8 +43,7 @@ Choose **Save** with **for this combo** to keep the fit and placement.
 
 **Hide collar clipping** hides only the cloth that crosses the armour. Enable **Follow the shape of the armour** for clipping.
 
-**Wrap around** and the top and bottom curves are experimental. Positive curves bring the edges forward.
-The wrap bends the moving cloth around the sides. Arms and weapons can pass through the front edges.
+The top and bottom curves are experimental. Positive values bring the edges forward. Negative values bend them back.
 
 ## License
 

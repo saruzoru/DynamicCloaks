@@ -1206,8 +1206,6 @@ constexpr const char* kPartTips[] = {
     "Show or hide the cape. Adjust its height, position and width.",
 };
 constexpr FitRow kFit[] = {
-    {Fit::WrapAround, Part::Whole, Unit::Toggle, "Wrap around (experimental)",
-     "Brings the sides of the cape around the arms and leaves the chest open. Works with either shoulder placement."},
     {Fit::WholeHeight, Part::Whole, Unit::Percent, "Total height %",
      "Stretches or shortens the whole cloak, including the collar."},
     {Fit::CollarStart, Part::Whole, Unit::Cm, "Cape start (cm)",

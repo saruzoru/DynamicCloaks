@@ -1068,7 +1068,7 @@ std::string ConfigText(const Config& c) {
       << ";   collarscalez and collarwidth scale the collar. neckinnerx/y, neckouterx/y and neckbothx/y adjust its opening and rim.\n"
       << ";   capeheight scales the cape. capemovex, capemovey and capemovez move it right, forward and up.\n"
       << ";   capeupperwidth and capelowerwidth scale each section. capedivide is the upper share from 0.1 to 0.9.\n"
-      << ";   Experimental: wraparound=1 brings the sides forward. capeuppercurve and capelowercurve range from -1 to 1.\n"
+      << ";   The experimental capeuppercurve and capelowercurve settings range from -1 to 1.\n"
       << ";   hidecollar=1 in the last field hides collar clipping for that setup.\n"
       << ";   on hides the cape from its first entry into armour upwards, even where it comes out again. Requires bBodyShell.\n"
       << ";   over and under apply only in full mode. The default nofit keeps cloth physics on and fitting off.\n"

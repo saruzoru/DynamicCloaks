@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 #include "fitting.h"
-#include "wrap_drape.h"
 
 #include <cstdio>
 #include <limits>
@@ -25,15 +24,14 @@ int main() {
     static_assert(F::NeckBothY == 14 && F::CollarStart == 15);
     F f;
     check(!f.any() && !f.transforms() && f.collarStart() == 6.f, "defaults");
-    check(f.showCollar() && f.showCape() && !f.hidesPart() && !f.wrapAround(), "visibility defaults");
+    check(f.showCollar() && f.showCape() && !f.hidesPart(), "visibility defaults");
     f.v[F::ShowCollar] = .49f;
     f.v[F::ShowCape] = .5f;
-    f.v[F::WrapAround] = .8f;
     f.v[F::CapeDivide] = .8f;
     f.clean();
-    check(f.any() && !f.transforms() && !f.showCollar() && f.showCape() && f.hidesPart() && f.wrapAround(),
-          "visibility, wrap and divide alone leave automatic fitting active");
-    check(f.v[F::ShowCollar] == 0.f && f.v[F::ShowCape] == 1.f && f.v[F::WrapAround] == 1.f, "binary switches");
+    check(f.any() && !f.transforms() && !f.showCollar() && f.showCape() && f.hidesPart(),
+          "visibility and divide alone leave automatic fitting active");
+    check(f.v[F::ShowCollar] == 0.f && f.v[F::ShowCape] == 1.f, "binary switches");
     f.v[F::ShowCape] = 0.f;
     check(f.hidesPart() && !f.showCollar() && !f.showCape(), "both hidden");
     f = {};
@@ -200,69 +198,17 @@ int main() {
     }
     f.v[F::CapeDivide] = .25f;
     check(f.curveAmount(-44.f,-94.f) == -1.f, "curve divide follows user setting");
-    f.v[F::WrapAround] = 1.f;
-    check(near(f.at({25,-19,-14}, -94.f), {25,-19,-14}), "wrapped curve applied only during drape");
-
-    dc::DrapeProfile profile;
-    std::vector<V3> panel;
-    for (int row = 0; row <= 24; ++row)
-        for (int x = -20; x <= 20; x += 2) panel.push_back({float(x), -18, 6.f - 4.f * row});
-    check(!profile.build(f, {}) && !profile.build(F{}, panel), "empty and disabled wrap");
-    f = {};
-    f.v[F::WrapAround] = 1.f;
-    check(profile.build(f, panel), "wrap profile builds");
-    const auto drape = [&](V3 p) {
-        auto live = f.at(p, -90.f);
-        profile.point(f, p, live).apply(live);
-        return live;
-    };
-    check(near(drape({20,-18,6}), {20,-18,6}) && near(drape({0,-18,-90}), {0,-18,-90}), "wrap holds neckline and centre");
-    for (float z : {-10.f, -46.f, -90.f}) {
-        const auto l = drape({-20,-18,z}), r = drape({20,-18,z}), s = drape({13,-18,z});
-        check(r.x >= 7.f && r.x <= 13.f && r.y >= 20.f && r.y <= 25.f &&
-              near(l, {-r.x, r.y, r.z}) && s.x >= 37.f && s.x <= 45.f, "front gap, arm clearance, symmetry");
-        check(r.z >= z && r.z <= z + 13.5f && (z > -31.f || r.z == z), "bounded top lift with hem unchanged");
-        const V3 edge{20,-18,z};
-        const auto point = profile.point(f, edge, edge);
-        V3 flying{100,-80,z+19};
-        point.apply(flying);
-        check(std::fabs(flying.z - (r.z + 19.f)) < .0001f && dc::len(flying - V3{r.x, r.y, r.z+19}) < 5.f,
-              "front trims motion in XY and preserves vertical movement");
-        V3 n{0,-1,0}, t{1,0,0};
-        point.rotate(n);
-        point.rotate(t);
-        check(n.y > 0.f && std::fabs(dc::len2(n)-1.f) < .001f && std::fabs(dc::dot(n,t)) < .001f,
-              "front normals turn and keep tangent perpendicular");
-    }
-    f.v[F::CapeUpperCurve] = 1.f;
-    f.v[F::CapeLowerCurve] = -1.f;
-    check(drape({20,-18,-14}).x < drape({20,-18,-74}).x, "wrap consumes curve controls");
-    f = {};
-    f.v[F::WrapAround] = 1.f;
-    f.v[F::CollarStart] = 16.6f;
-    f.v[F::ShowCollar] = 0.f;
-    f.v[F::WholeMoveY] = 2.f;
-    check(profile.build(f, panel), "high tucked border");
-    const auto tip = drape({20,-18,3}), side = drape({13,-18,3});
-    check(tip.z > 13.f && tip.z < f.collarStart() && tip.y > 20.f && tip.x > 5.f && tip.x < 13.f,
-          "front trim rises to neckline");
-    check(side.x > 27.f && side.x < 34.f && side.z+5.f < tip.z, "shoulder tapers below front trim");
-    const auto wrist = drape({16,-18,-42});
-    check(wrist.x > 33.f && wrist.y > 15.f, "clearance at the outside of hand");
-    check(drape({13,-18,-90}).x > drape({13,-18,-42}).x, "slight flare at hem");
-    float zLast = -999.f;
-    for (float z = -50.f; z <= 17.f; z += .125f) {
-        const auto q = drape({20,-18,z});
-        check(dc::finite(q) && q.z > zLast, "front trim rows remain ordered");
-        zLast = q.z;
-    }
     {
+        f = {};
+        f.v[F::CollarStart] = 16.6f;
+        f.v[F::ShowCollar] = 0.f;
+        f.v[F::WholeMoveY] = 2.f;
         const V3 v{8,-34,16};
         V3 at=v;
-        dc::DrapePoint::tucked(f,v,v).apply(at);
+        dc::TuckPoint::from(f,v,v).apply(at);
         check(at.y > -10.f && at.x==v.x && at.z==v.z, "tucked hidden edge stays in contact");
         at={8,-34,-28};
-        dc::DrapePoint::tucked(f,at,at).apply(at);
+        dc::TuckPoint::from(f,at,at).apply(at);
         check(at.y==-34.f, "tuck leaves the free hem alone");
     }
     if (!failures) std::puts("Fitting checks passed.");

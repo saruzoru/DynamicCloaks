@@ -162,13 +162,11 @@ bool Stage::rebuild(std::string& why) {
     if (cutReady_) armour_->draw.cutter={};
     shape_.clear();
     uv_.clear();
-    const bool wrap = opt_.mode == 0 && opt_.fit.wrapAround();
-    const bool seat = opt_.mode == 0 && opt_.tuckUnder && !opt_.fit.showCollar() && !wrap;
-    const bool own = opt_.mode == 0 && (opt_.fit.transforms() || wrap || seat);
+    const bool seat = opt_.mode == 0 && opt_.tuckUnder && !opt_.fit.showCollar();
+    const bool own = opt_.mode == 0 && (opt_.fit.transforms() || seat);
     float hem = 0;
-    DrapeProfile profile;
-    drape_.clear();
-    if (wrap || seat) drape_.resize(cape_->shapes.size());
+    tuck_.clear();
+    if (seat) tuck_.resize(cape_->shapes.size());
     std::vector<float> collarZ;
     const bool split=opt_.fit.hidesPart();
     std::vector<std::vector<float>> heights(split ? cape_->shapes.size() : 0);
@@ -193,15 +191,12 @@ bool Stage::rebuild(std::string& why) {
             for (const auto& p:s.pos) heights[ci].push_back(p.z);
         }
         M34 back{};
-        if (!ci && own) {
-            hem = Fitting::hemZ(s.pos);
-            if (wrap && !profile.build(opt_.fit, s.pos)) drape_.clear();
-        }
+        if (!ci && own) hem = Fitting::hemZ(s.pos);
         if (own && invertAffine(c.skinToRef, back)) {
-            if (ci < drape_.size()) drape_[ci].reserve(s.pos.size());
+            if (ci < tuck_.size()) tuck_[ci].reserve(s.pos.size());
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
                 const V3 to = opt_.fit.at(s.pos[i], hem);
-                if (ci < drape_.size()) drape_[ci].push_back(seat ? DrapePoint::tucked(opt_.fit,s.pos[i],to) : profile.point(opt_.fit, s.pos[i], to));
+                if (ci < tuck_.size()) tuck_[ci].push_back(TuckPoint::from(opt_.fit,s.pos[i],to));
                 s.skinPos[i] += back.vec(to - s.pos[i]);
                 s.pos[i] = to;
             }
@@ -392,9 +387,8 @@ void Stage::write(Frame& out) {
                 nr = bind[i].restNormal;
                 if (carry) at += layers_.pinned(*mesh_, bind[i]);
             } else if (carry) at += layers_.at(*mesh_, bind[i]);
-            if (si < drape_.size() && i < drape_[si].size()) {
-                drape_[si][i].apply(at);
-                drape_[si][i].rotate(nr);
+            if (si < tuck_.size() && i < tuck_[si].size()) {
+                tuck_[si][i].apply(at);
             }
             if (!finite(at)) at = s.pos[i];
             if (si == 0) drawn_.push_back(at);

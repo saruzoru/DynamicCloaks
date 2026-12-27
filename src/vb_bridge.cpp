@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Saruzoru
 #include "pch.h"
 #include "vb_bridge.h"
-#include "wrap_drape.h"
 #include "preview_game.h"
 #include "armour_draw.h"
 #include "cape_cut.h"
@@ -504,7 +503,7 @@ struct ShapeBridge {
     bool pairedIndices=false;
     std::shared_ptr<const dc::cut::CapeDraw> capeLayout;
     std::vector<float> partHeights;
-    std::vector<dc::DrapePoint> drape;
+    std::vector<dc::TuckPoint> tuckPoints;
     std::unique_ptr<dc::cut::CapeDraw> localDraw;
     std::vector<fits::U> partNeck;
     bool partBridges=false,linkedDraw=false;
@@ -1585,8 +1584,8 @@ void KeepForCut(CloakInstance& inst, const dc::FrameInput& in, const dc::SimPara
                       !fitted && inst.cutSkin.size() == primary.mvSkin.size() ? &inst.cutSkin : nullptr, f.cape);
         if (f.cape.empty()) return;
     }
-    if (!primary.drape.empty() && primary.drape.size()==f.cape.size())
-        for (size_t i=0;i<f.cape.size();++i) primary.drape[i].apply(f.cape[i]);
+    if (!primary.tuckPoints.empty() && primary.tuckPoints.size()==f.cape.size())
+        for (size_t i=0;i<f.cape.size();++i) primary.tuckPoints[i].apply(f.cape[i]);
     f.mats = in.armourMats;
     f.toTorso = inv;
     f.surface = in.armour;
@@ -1921,21 +1920,18 @@ void ApplyFitting(CloakInstance& inst,std::vector<dc::ShapeMeshInput>& inputs,co
         inst.collarZ.reserve(inputs.front().pos.size());
         for (const auto& p:inputs.front().pos) inst.collarZ.push_back(p.z);
     }
-    const bool seat = inst.tuckUnder && !inst.fit.showCollar() && !inst.fit.wrapAround();
-    if (inputs.empty() || refOf.size()!=inputs.size() || (!inst.fit.transforms() && !inst.fit.wrapAround() && !seat)) return;
+    const bool seat = inst.tuckUnder && !inst.fit.showCollar();
+    if (inputs.empty() || refOf.size()!=inputs.size() || (!inst.fit.transforms() && !seat)) return;
     const float hem = dc::Fitting::hemZ(inputs.front().pos);
-    dc::DrapeProfile profile;
-    const bool wrap = inst.fit.wrapAround() && profile.build(inst.fit,inputs.front().pos);
-    if (wrap) spdlog::info("'{}': experimental wrap active",inst.label);
     for (std::size_t si=0;si<inputs.size();++si) {
         auto& mesh=inputs[si];
         dc::M34 back{};
         if (dc::invertAffine(refOf[si],back)) {
-            auto* drape=(wrap || seat) && si<inst.shapes.size() && inst.shapes[si] ? &inst.shapes[si]->drape : nullptr;
-            if (drape) { drape->clear(); drape->reserve(mesh.pos.size()); }
+            auto* points=seat && si<inst.shapes.size() && inst.shapes[si] ? &inst.shapes[si]->tuckPoints : nullptr;
+            if (points) { points->clear(); points->reserve(mesh.pos.size()); }
             for (std::size_t v=0;v<mesh.pos.size();++v) {
                 const auto to=inst.fit.at(mesh.pos[v],hem);
-                if (drape) drape->push_back(seat ? dc::DrapePoint::tucked(inst.fit,mesh.pos[v],to) : profile.point(inst.fit,mesh.pos[v],to));
+                if (points) points->push_back(dc::TuckPoint::from(inst.fit,mesh.pos[v],to));
                 mesh.skinPos[v]+=back.vec(to-mesh.pos[v]);
                 mesh.pos[v]=to;
             }
@@ -3770,18 +3766,18 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
                 if (std::memcmp(basisFrame.m[r],refToSkin.m[r],3*sizeof(float))!=0) cached=false;
         }
         const float thickness=inst.layered ? dc::kLayeredFur : 1.f;
-        dc::M34 wrapToRef{};
-        const bool drape=!linked && cnt && sb.drape.size()>=cnt && dc::invertAffine(refToSkin,wrapToRef);
-        const auto bend=[&](std::uint32_t v,dc::V3& bind) {
-            auto local=wrapToRef.point(bind);
-            sb.drape[v].apply(local);
-            if (dc::finite(local)) bind=refToSkin.point(local);
-            if (v<sNorm.size()) sb.drape[v].rotate(sNorm[v]);
-            if (v<sTan.size()) sb.drape[v].rotate(sTan[v]);
+        dc::M34 skinToTuck{};
+        const bool tuckEdge=!linked && cnt && sb.tuckPoints.size()>=cnt && dc::invertAffine(refToSkin,skinToTuck);
+        const auto seatPoint=[&](std::uint32_t v,dc::V3& bind) {
+            if (sb.tuckPoints[v].seat<=0.f) return;
+            auto local=skinToTuck.point(bind);
+            const float startY=local.y;
+            sb.tuckPoints[v].apply(local);
+            if (local.y!=startY && dc::finite(local)) bind=refToSkin.point(local);
         };
         for (std::uint32_t v = 0; v < cnt; ++v) {
             if (!linked && bindings[v].freeWeight <= 0.0f) {
-                if (shifted || restore || pinnedHere || drape) {
+                if (shifted || restore || pinnedHere || tuckEdge) {
                     const bool sculpt=!dynamic && si<inst.manualSkin.size() && v<inst.manualSkin[si].size();
 
                     auto bind=sculpt ? inst.manualSkin[si][v] :
@@ -3790,18 +3786,7 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
                         refToSkin.point(sPos[v]);
                     if (secondary) bind+=refToSkin.vec(layers.pinned(*inst.mesh,bindings[v]));
                     else if (shifted) bind+=shift[v];
-                    if (drape) {
-                        bend(v,bind);
-                        if (writeNT && v<sNorm.size() && v<sTan.size()) {
-                            auto* packed=ob.cpuBytes.data()+std::size_t(v)*lay.stride;
-                            const auto pinnedFrame=dc::PackFurBasis(refToSkin.vec(sNorm[v]),refToSkin.vec(sTan[v]),sb.basisSign(v));
-                            std::memcpy(packed+lay.normOff,pinnedFrame.normal,lay.tanOff==kNoOff ? 3 : 4);
-                            if (lay.tanOff!=kNoOff) {
-                                std::memcpy(packed+lay.tanOff,pinnedFrame.tangent,4);
-                                if (lay.posHasW) std::memcpy(packed+12,&pinnedFrame.bx,4);
-                            }
-                        }
-                    }
+                    if (tuckEdge) seatPoint(v,bind);
                     WritePos(ob.cpuBytes.data() + std::size_t(v) * lay.stride,bind,lay.posFloat);
                 }
                 continue;
@@ -3812,7 +3797,7 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
             auto pSkin = refToSkin.point(local);
             if (secondary) pSkin+=refToSkin.vec(layers.at(*inst.mesh,bindings[v]));
             else if (shifted) pSkin+=shift[v];
-            if (drape) bend(v,pSkin);
+            if (tuckEdge) seatPoint(v,pSkin);
             WritePos(vp, pSkin, lay.posFloat);
             if (writeNT) {
                 const bool reverse=linked && dc::dot(bindings[v].restNormal,inst.mesh->shapes[0].verts[k].restNormal)<0;

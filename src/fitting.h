@@ -22,7 +22,7 @@ struct Fitting {
                 CollarStart, NeckMoveX, NeckMoveY, NeckMoveZ,
                 WholeHeight, WholeMoveY, CollarScaleZ, CollarWidth, CapeHeight,
                 CapeMoveX, CapeMoveY, CapeMoveZ, CapeUpperWidth, CapeLowerWidth, CapeDivide,
-                ShowCollar, ShowCape, WrapAround, CapeUpperCurve, CapeLowerCurve, Count };
+                ShowCollar, ShowCape, CapeUpperCurve, CapeLowerCurve, Count };
     static constexpr float kCollarStart = 6.f;
     static constexpr float kCollarTop = 34.f;
     static constexpr float kDefaultHem = -86.f;
@@ -42,7 +42,7 @@ struct Fitting {
         {"capemovex", -10.f, 10.f, 0.f}, {"capemovey", -10.f, 10.f, 0.f}, {"capemovez", -10.f, 10.f, 0.f},
         {"capeupperwidth", .5f, 1.8f, 1.f}, {"capelowerwidth", .5f, 1.8f, 1.f},
         {"capedivide", .1f, .9f, .5f}, {"showcollar", 0.f, 1.f, 1.f}, {"showcape", 0.f, 1.f, 1.f},
-        {"wraparound", 0.f, 1.f, 0.f}, {"capeuppercurve", -1.f, 1.f, 0.f}, {"capelowercurve", -1.f, 1.f, 0.f}}};
+        {"capeuppercurve", -1.f, 1.f, 0.f}, {"capelowercurve", -1.f, 1.f, 0.f}}};
     std::array<float, Count> v = [] {
         std::array<float, Count> d{};
         for (int i = 0; i < Count; ++i) d[i] = kValues[i].def;
@@ -54,14 +54,13 @@ struct Fitting {
     bool transforms() const {
         for (int i = 0; i < Count; ++i)
             if (i != CollarStart && i != CapeDivide && i != ShowCollar && i != ShowCape &&
-                i != WrapAround && v[i] != kValues[i].def) return true;
+                v[i] != kValues[i].def) return true;
         return false;
     }
     float collarStart() const { return v[CollarStart]; }
     bool showCollar() const { return v[ShowCollar] >= .5f; }
     bool showCape() const { return v[ShowCape] >= .5f; }
     bool hidesPart() const { return !showCollar() || !showCape(); }
-    bool wrapAround() const { return v[WrapAround] >= .5f; }
     void clean() {
         for (int i = 0; i < Count; ++i) {
             const auto& k = kValues[i];
@@ -70,7 +69,6 @@ struct Fitting {
         }
         v[ShowCollar] = showCollar() ? 1.f : 0.f;
         v[ShowCape] = showCape() ? 1.f : 0.f;
-        v[WrapAround] = wrapAround() ? 1.f : 0.f;
     }
 
     static float hemZ(const std::vector<V3>& points) {
@@ -157,7 +155,7 @@ struct Fitting {
             const float lower = lowerWeight((start - p.z) / span);
             const float width = v[CapeUpperWidth] + (v[CapeLowerWidth] - v[CapeUpperWidth]) * lower;
             o.x *= 1.f + (width - 1.f) * ease(0.f, std::min(8.f, span * .05f), start - p.z);
-            const float curve = wrapAround() ? 0.f : curveAmount(p.z, hem);
+            const float curve = curveAmount(p.z, hem);
             if (std::fabs(curve) > 1e-6f) {
                 const float curvature = curve * .04f;
                 const float x = std::fabs(o.x), arc = std::min(30.f, x);
@@ -196,6 +194,24 @@ struct Fitting {
         o.y += v[WholeMoveY];
         o.z += v[Up];
         return o;
+    }
+};
+
+struct TuckPoint {
+    float seat = 0.f, backLimit = 0.f;
+    static TuckPoint from(const Fitting& fit, V3 original, V3 fitted) {
+        TuckPoint pt;
+        const float below=fit.collarStart()-original.z;
+        if (below>=34.f || original.y>=0.f || !finite(fitted)) return pt;
+
+        pt.seat=Fitting::ease(34.f,9.f,below)*Fitting::ease(0.f,-6.f,original.y);
+        const float span=Fitting::ease(-1.f,22.f,below);
+        pt.backLimit=-8.f-14.f*span + (fitted.y-original.y);
+        return pt;
+    }
+
+    void apply(V3& livePos) const {
+        if (seat>0.f && livePos.y<backLimit) livePos.y=std::lerp(livePos.y,backLimit,seat);
     }
 };
 

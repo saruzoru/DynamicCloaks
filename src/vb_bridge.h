@@ -16,10 +16,17 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace dcp::bridge {
 RE::NiSkinPartition* CollisionPartition(RE::NiSkinPartition* part);
+
+struct ShapeScan {
+    RE::NiAVObject* root = nullptr;
+    std::unordered_set<RE::NiAVObject*> live;
+};
+bool CanScanShape(RE::BSTriShape* tri, RE::NiAVObject* actorRoot, ShapeScan* scan = nullptr);
 struct ShapeBridge;
 struct AttachBuild;
 struct ArmourCut;
@@ -59,12 +66,14 @@ struct CloakInstance {
     std::uint32_t cutIdle = 0, cutLost = 0, cutKept = 0;
     std::string label;
     std::uint64_t groupKey = 0;
+    std::uint64_t sourceKey = 0;
     int bipedSlot = -1;
     bool builtIn = false;
     bool noFit = false;
     bool frozen = false;
     bool fur = false;
     bool linkedFur = false;
+    std::uint32_t furBasisCount = 0;
     bool layered = false;
     bool origHadSMP = false;
     bool ready = false;
@@ -98,6 +107,7 @@ struct CloakInstance {
     dc::StepStats lastStats{};
 
     std::shared_ptr<AttachBuild> build;
+    RE::NiPointer<RE::NiAVObject> attachRoot;
     bool meshShared = false;
     std::uint32_t actorId = 0;
     float readMs = 0.0f;
@@ -145,6 +155,8 @@ std::uint32_t ShapeObjects(const CloakInstance& inst, const void** out, std::uin
 void FillBoneMats(const CloakInstance& inst, std::vector<dc::M34>& outMats);
 
 void CheckRigidBones(CloakInstance& inst);
+
+bool PosePausedFur(CloakInstance& inst);
 
 void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist, const Config& cfg);
 

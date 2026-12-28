@@ -211,13 +211,33 @@ bool Stage::rebuild(std::string& why, bool goOn) {
     std::vector<float> collarZ;
     const bool split=opt_.fit.hidesPart();
     std::vector<std::vector<float>> heights(split ? cape_->shapes.size() : 0);
+
+    std::vector<std::vector<std::uint32_t>> shellVertices(cape_->shapes.size());
+    std::vector<bool> peltLayer(cape_->shapes.size());
+    bool peltHide=false;
+    if (cape_->fur) {
+        const auto& hide=cape_->shapes.front();
+        FurMatchContext furContext;
+        std::vector<FurLink> shell;
+        for (std::size_t ci=1;ci<cape_->shapes.size();++ci) {
+            const auto& c=cape_->shapes[ci];
+            if (!MatchFurShell(hide.in,c.in,shell,nullptr,&furContext) || shell.empty()) continue;
+            auto& links=shellVertices[ci];
+            links.reserve(shell.size());
+            for (const auto& x:shell) links.push_back(x.primary);
+            if (hide.onTorso && c.onTorso && shell.front().winding) {
+                peltLayer[ci]=true;
+                peltHide=true;
+            }
+        }
+    }
     for (std::size_t ci = 0; ci < cape_->shapes.size(); ++ci) {
         const auto& c = cape_->shapes[ci];
         auto s = c.in;
         auto uv = c.uv;
-        std::vector<FurLink> shell;
-        if (ci > 0 && cape_->fur && !MatchFurShell(cape_->shapes[0].in, c.in, shell)) shell.clear();
-        if (opt_.meshSubdivide > 0 && shell.empty()) {
+        const auto& links=shellVertices[ci];
+        if (peltLayer[ci]) s.hideVertex=links;
+        if (opt_.meshSubdivide > 0 && links.empty() && (ci || !peltHide)) {
             subdivide::SubdividePreviewShape(s, uv, opt_.meshSubdivide, cape_->fur ? 1 : 3, c.skinToRef);
         }
         if (!ci && opt_.hideCollar) {
@@ -252,8 +272,8 @@ bool Stage::rebuild(std::string& why, bool goOn) {
             if (ci < tuck_.size()) tuck_[ci].reserve(s.pos.size());
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
                 V3 to = fit_.points.enabled ? warp.at(s.pos[i]) : fit_.at(s.pos[i], hem);
-                if (fit_.points.enabled && i < shell.size()) {
-                    const V3 hide = cape_->shapes[0].in.pos[shell[i].primary];
+                if (fit_.points.enabled && i < links.size()) {
+                    const V3 hide = cape_->shapes[0].in.pos[links[i]];
                     to = s.pos[i] + (warp.at(hide) - hide);
                 }
                 if (ci < tuck_.size()) tuck_[ci].push_back(TuckPoint::from(fit_,s.pos[i],to));
@@ -267,8 +287,7 @@ bool Stage::rebuild(std::string& why, bool goOn) {
     }
     auto mesh = std::make_shared<ClothMesh>();
     ClothMeshInfo info;
-    auto inputs = shape_;
-    if (!mesh->build(inputs, info)) { why = info.err; mesh_.reset(); return false; }
+    if (!mesh->build(shape_, info)) { why = info.err; mesh_.reset(); return false; }
     mesh_ = std::move(mesh);
     sheet_ = {};
     sim_ = {};
@@ -291,12 +310,10 @@ bool Stage::rebuild(std::string& why, bool goOn) {
         linkedDraw_.assign(shape_.size(),false);
         for (size_t i=0;i<shape_.size();++i) {
             auto& shape=shape_[i];
-            std::vector<FurLink> fur;
-            const bool linked=!i || (cape_->fur && MatchFurShell(front,shape,fur));
+            const auto& links=shellVertices[i];
+            const bool linked=!i || !links.empty();
             if (!linked && !split) continue;
             linkedDraw_[i]=linked;
-            std::vector<std::uint32_t> links;
-            for (const auto& x:fur) links.push_back(x.primary);
             cut::CapeDraw::Lists ids(1);
             ids[0].assign(shape.indices.begin(),shape.indices.end());
             const auto& primary=linked ? front : shape;
@@ -460,14 +477,28 @@ void Stage::write(Frame& out) {
         const auto& s = shape_[si];
         const auto& bind = mesh_->shapes[si].verts;
         const auto& map = cape_->shapes[si].skinToRef;
-        mesh_->reconstructShape(si, points_, normals_, pos_, nrm_, tan_);
-        const std::size_t n = std::min(pos_.size(), s.pos.size());
+        const auto& hide=cape_->shapes.front().in.pos;
+        const auto& source=cape_->shapes[si].in.pos;
+        const bool pelt=moves && si && !hide.empty() && drawn_.size()==hide.size() &&
+            s.hideVertex.size()==s.pos.size() && source.size()==s.pos.size() &&
+            (source.size()==hide.size() || source.size()==4*hide.size());
+        if (!pelt) mesh_->reconstructShape(si, points_, normals_, pos_, nrm_, tan_);
+        const std::size_t n = pelt ? s.pos.size() : std::min(pos_.size(), s.pos.size());
         const auto base = stillCount + std::uint32_t(out.live.size() / 8);
         const auto& uv = si < uv_.size() ? uv_[si] : cape_->shapes[si].uv;
         for (std::size_t i = 0; i < n; ++i) {
-            V3 at = pos_[i], nr = nrm_[i];
+            V3 at = pelt ? s.pos[i] : pos_[i], nr = pelt ? bind[i].restNormal : nrm_[i];
             const bool pinned = bind[i].freeWeight <= 0;
             if (!moves) { at = s.pos[i]; nr = bind[i].restNormal; }
+            else if (pelt) {
+                const auto k=s.hideVertex[i];
+                if (k<hide.size()) {
+                    at=drawn_[k]+(source[i]-hide[k]);
+                    const auto* normal=out.live.data()+8*std::size_t(k)+4;
+                    const auto copy=i/hide.size();
+                    nr=V3{normal[0],normal[1],normal[2]}*((copy==1 || copy==2) ? -1.f : 1.f);
+                }
+            }
             else if (si == 0) {
                 if (pinned && (wrapped_ || fit_.points.enabled) && opt_.mode == 0) at = map.point(s.skinPos[i]);
                 if (shift.size() == n) at += map.vec(shift[i]);
@@ -478,7 +509,7 @@ void Stage::write(Frame& out) {
                 nr = bind[i].restNormal;
                 if (carry) at += layers_.pinned(*mesh_, bind[i]);
             } else if (carry) at += layers_.at(*mesh_, bind[i]);
-            if (si < tuck_.size() && i < tuck_[si].size()) {
+            if (!pelt && si < tuck_.size() && i < tuck_[si].size()) {
                 tuck_[si][i].apply(at);
             }
             if (!finite(at)) at = s.pos[i];

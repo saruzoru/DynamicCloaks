@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
-project(DynamicCloaks VERSION 1.29.0 LANGUAGES CXX)
+project(DynamicCloaks VERSION 1.30.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 set(DC_COMMONLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/extern/CommonLibSSE-NG" CACHE PATH "CommonLibSSE-NG checkout")
+set(DC_VCPKG_ROOT "$ENV{VCPKG_ROOT}" CACHE PATH "vcpkg checkout")
 
 if(MSVC)
   file(TO_NATIVE_PATH "${DC_COMMONLIB_DIR}" DC_CLIB_NATIVE)
@@ -13,6 +14,12 @@ if(MSVC)
   add_compile_options(
     "/d1trimfile:${DC_CLIB_NATIVE}\\"
     "/d1trimfile:${DC_COMMONLIB_DIR}/"
+  )
+  if(DC_VCPKG_ROOT)
+    file(TO_NATIVE_PATH "${DC_VCPKG_ROOT}" DC_PKGS_NATIVE)
+    add_compile_options("/d1trimfile:${DC_PKGS_NATIVE}\\" "/d1trimfile:${DC_VCPKG_ROOT}/")
+  endif()
+  add_compile_options(
     "/d1trimfile:${DC_SRC_NATIVE}\\"
     "/d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/"
   )
@@ -32,6 +39,12 @@ target_include_directories(cloth_sim PUBLIC src)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline.cpp")
 add_executable(cloak_offline tests/offline.cpp)
 target_link_libraries(cloak_offline PRIVATE cloth_sim)
+add_executable(turn_offline tests/turn_offline.cpp)
+target_link_libraries(turn_offline PRIVATE cloth_sim)
+add_executable(runtime_offline tests/runtime_offline.cpp)
+target_link_libraries(runtime_offline PRIVATE cloth_sim)
+add_executable(handoff_offline tests/handoff_offline.cpp)
+target_link_libraries(handoff_offline PRIVATE cloth_sim)
 
 add_executable(mv_offline tests/mv_offline.cpp src/cloak_mv.cpp)
 target_include_directories(mv_offline PRIVATE src)
@@ -72,6 +85,12 @@ if(DC_BUILD_PLUGIN)
   set(SKSE_SUPPORT_PATCH_SAFETY OFF CACHE BOOL "" FORCE)
   add_subdirectory("${DC_COMMONLIB_DIR}" CommonLib EXCLUDE_FROM_ALL)
 
+  if(TARGET runtime_offline)
+    target_sources(runtime_offline PRIVATE src/config.cpp)
+    target_link_libraries(runtime_offline PRIVATE CommonLibSSE::CommonLibSSE)
+    target_compile_definitions(runtime_offline PRIVATE DC_TEST_CONFIG NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+
   add_library(DynamicCloaks SHARED
     src/main.cpp
     src/cape_export.cpp
@@ -96,6 +115,6 @@ if(DC_BUILD_PLUGIN)
   target_precompile_headers(DynamicCloaks PRIVATE src/pch.h)
   target_compile_definitions(DynamicCloaks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MSVC)
-    target_link_options(DynamicCloaks PRIVATE "/PDBALTPATH:DynamicCloaks.pdb")
+    target_link_options(DynamicCloaks PRIVATE "/PDBALTPATH:DynamicCloaks.pdb" "/MAP:$<TARGET_FILE_DIR:DynamicCloaks>/DynamicCloaks.map")
   endif()
 endif()

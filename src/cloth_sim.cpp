@@ -13,7 +13,6 @@ constexpr float kGravityAccel = 686.0f;
 constexpr float kTeleportDist = 80.0f;
 constexpr float kTeleportSpeed = 8000.0f;
 constexpr float kMaxSpeed = 600.0f;
-constexpr float kMaxFrameAccel = 1600.0f;
 constexpr float kMaxTurnRate = 5.0f;
 constexpr float kLinInertia = 0.60f;
 constexpr float kBobInertia = 0.9f;
@@ -21,8 +20,7 @@ constexpr float kBobSmooth = 0.04f;
 constexpr float kMaxBobSpeed = 260.0f;
 constexpr float kMaxBobAccel = 2500.0f;
 constexpr float kRotInertia = 0.7f;
-constexpr float kVelWindow = 0.09f;
-constexpr float kVelSmooth = 0.08f;
+constexpr float kAngWindow = 0.09f;
 constexpr float kAngSmooth = 0.05f;
 constexpr float kStep = 1.0f / 300.0f;
 constexpr float kTetherSlack = 1.03f;
@@ -128,15 +126,12 @@ bool ClothSim::init(const ClothMesh* mesh) {
     hasPrev_ = false;
     prevShellId_ = 0;
     shellEase_ = 0.0f;
-    histCount_ = 0;
-    velSmooth_ = {};
-    angSmooth_ = {};
-    prevAngVel_ = {};
-    hasVel_ = false;
+    motion_ = {};
     hasBob_ = false;
     bobVel_ = {};
     accum_ = 0.0f;
     prevCaps_.clear();
+    frontFlaps_.clear();
     if (!mesh_ || !mesh_->ok) return false;
     const std::size_t n = mesh_->restPos.size();
     pos_.assign(n, V3{});
@@ -149,6 +144,19 @@ bool ClothSim::init(const ClothMesh* mesh) {
     clampHeight_ = kClampLow - 1.0f;
     shoulderMotion_.resize(n);
     steadyMass_.resize(n);
+
+    if (mesh_->wrappedPelt) {
+        const float shoulder = shoulderReferenceZ(*mesh_);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto& r = mesh_->restPos[i];
+            if (mesh_->freeWeight[i] <= 0 || r.y <= 5.f || r.z >= shoulder + 8.f) continue;
+            const float give = std::clamp((shoulder + 8.f - r.z) * .05f, .25f, 1.f);
+            const float reach = 9.f * give;
+            const float inward = std::min(reach, std::max(1.f, std::abs(r.x) * .78f));
+            frontFlaps_.push_back({i, r.x - (r.x > 0 ? inward : reach), r.x + (r.x < 0 ? inward : reach),
+                                   r.y - 3.f, r.y + 12.f * give});
+        }
+    }
     pinPrev_.assign(n, V3{});
     pinCur_.assign(n, V3{});
     structLambda_.assign(mesh_->structEdges.size(), 0.0f);
@@ -178,11 +186,7 @@ void ClothSim::reset(const M34& spine2World) {
     prevRef_ = spine2World;
     hasPrev_ = true;
     pinValid_ = false;
-    histCount_ = 0;
-    velSmooth_ = {};
-    angSmooth_ = {};
-    prevAngVel_ = {};
-    hasVel_ = false;
+    motion_ = {};
     hasBob_ = false;
     bobVel_ = {};
     accum_ = 0.0f;
@@ -228,106 +232,27 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
     const V3 org = ref.trans();
     const bool resync = resync_;
     resync_ = false;
-    if (resync) {
-        prevRef_ = ref;
-        velSmooth_ = {};
-    }
+    if (resync) prevRef_ = ref;
     const bool teleported = resync || len(org - prevRef_.trans()) > std::max(kTeleportDist, kTeleportSpeed * dt);
     if (teleported) {
-        histCount_ = 0;
-        hasVel_ = false;
+        motion_ = {};
         hasBob_ = false;
         bobVel_ = {};
-        angSmooth_ = {};
-        prevAngVel_ = {};
         prevCaps_.clear();
         prevShellPose_.ok = false;
         pinValid_ = false;
     }
-
-    V3 rotVec{};
-    if (!teleported) {
-        const Basis pb = basisOf(prevRef_);
-        float r[3][3];
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) r[i][j] = dot(basis.c[i], pb.c[j]);
-        const float ang = std::acos(std::clamp((r[0][0] + r[1][1] + r[2][2] - 1.0f) * 0.5f, -1.0f, 1.0f));
-        if (ang > 1e-6f && ang < 3.1f) {
-            rotVec = unitOr({r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]}, {0, 0, 1}) * ang;
-        }
-    }
-
-    for (int k = kHist - 1; k > 0; --k) {
-        histPos_[k] = histPos_[k - 1];
-        histRot_[k] = histRot_[k - 1];
-        histDt_[k] = histDt_[k - 1];
-    }
+    const V3 rotVec = teleported ? V3{} : FrameMotion::turn(basis.c, basisOf(prevRef_).c);
     M34 invRoot{};
     const bool useRoot = in.hasRoot && finiteM(in.rootWorld) && invertAffine(in.rootWorld, invRoot);
-    histPos_[0] = useRoot ? in.rootWorld.trans() : org;
-    histRot_[0] = rotVec;
-    histDt_[0] = dt;
-    histCount_ = std::min(histCount_ + 1, kHist);
-
-    V3 dVel{};
-    if (histCount_ >= 2) {
-        const int nd = histCount_ - 1;
-        if (nd >= 3) {
-            float var[2] = {0.0f, 0.0f};
-            for (int al = 0; al < 2; ++al) {
-                V3 mv{}, mw{};
-                for (int j = 0; j < nd; ++j) {
-                    const float inv = 1.0f / std::max(histDt_[j + al], 1e-4f);
-                    mv += (histPos_[j] - histPos_[j + 1]) * inv;
-                    mw += histRot_[j] * (60.0f * inv);
-                }
-                mv *= 1.0f / float(nd);
-                mw *= 1.0f / float(nd);
-                for (int j = 0; j < nd; ++j) {
-                    const float inv = 1.0f / std::max(histDt_[j + al], 1e-4f);
-                    var[al] += len2((histPos_[j] - histPos_[j + 1]) * inv - mv) + len2(histRot_[j] * (60.0f * inv) - mw);
-                }
-            }
-
-            if (var[1] < var[0] * 0.8f) lagged_ = true;
-            else if (var[0] < var[1] * 0.8f) lagged_ = false;
-        }
-        const int al = lagged_ ? 1 : 0;
-        int m = 0;
-        float T = 0.0f;
-        V3 rotSum{};
-        while (m < nd && T < kVelWindow) {
-            T += histDt_[m + al];
-            rotSum += histRot_[m];
-            ++m;
-        }
-        const float invT = 1.0f / std::max(T, 1e-4f);
-        const V3 vWin = (histPos_[0] - histPos_[m]) * invT;
-        const V3 wWin = rotSum * invT;
-        if (!hasVel_) {
-            velSmooth_ = vWin;
-            angSmooth_ = wWin;
-            prevAngVel_ = wWin;
-            hasVel_ = true;
-        } else {
-            const V3 prev = velSmooth_;
-            velSmooth_ = velSmooth_ + (vWin - velSmooth_) * (1.0f - std::exp(-dt / kVelSmooth));
-            angSmooth_ = angSmooth_ + (wWin - angSmooth_) * (1.0f - std::exp(-dt / kAngSmooth));
-            dVel = velSmooth_ - prev;
-            const float dl = len(dVel), lim = kMaxFrameAccel * dt;
-            if (dl > lim) dVel *= lim / dl;
-        }
-    } else {
-        angSmooth_ = {};
-        prevAngVel_ = {};
-    }
-    const V3 frameVelL = toBody(basis, velSmooth_) * invS;
+    const V3 dVel = motion_.update(useRoot ? in.rootWorld.trans() : org, rotVec, dt, kAngWindow, kAngSmooth, kMaxTurnRate);
+    const V3 frameVelL = toBody(basis, motion_.velocity) * invS;
 
     V3 dBobW{};
     if (useRoot) {
         const V3 bob = invRoot.point(org);
         if (hasBob_ && !teleported) {
-            const float dtPair = std::max((lagged_ && histCount_ >= 2) ? histDt_[1] : dt, 1e-4f);
+            const float dtPair = motion_.poseTime();
             const V3 vRaw = (bob - bobPrev_) * (1.0f / dtPair);
             if (len(in.rootWorld.vec(vRaw)) > kMaxBobSpeed) {
                 bobVel_ = {};
@@ -347,12 +272,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
         hasBob_ = false;
     }
 
-    V3 omegaApp = angSmooth_;
-    {
-        const float omLen = len(omegaApp);
-        if (omLen > kMaxTurnRate) omegaApp *= kMaxTurnRate / omLen;
-    }
-    prevAngVel_ = omegaApp;
+    const V3 omegaApp = motion_.turnRate;
     V3 turnAxis{0, 0, 1};
     float turnRate = len(omegaApp);
     if (turnRate > 1e-5f) {
@@ -523,7 +443,7 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
     const V3 upL = toBody(basis, {0.0f, 0.0f, 1.0f});
     const V3 upPrevL = toBody(basisOf(prevRef_), {0.0f, 0.0f, 1.0f});
 
-    V3 airL = toBody(basis, in.windWorld * p.windResponse - velSmooth_ * p.moveWind) * invS;
+    V3 airL = toBody(basis, in.windWorld * p.windResponse - motion_.velocity * p.moveWind) * invS;
     {
         const float al = len(airL), lim = p.maxAirSpeed * invS;
         if (al > lim && al > 1e-4f) airL *= lim / al;
@@ -845,6 +765,18 @@ void ClothSim::step(float dt, const FrameInput& in, const SimParams& pIn, StepSt
                     contactMask_[i] |= 1u;
                     contactNorm_[i] += V3{0.0f, -1.0f, 0.0f};
                 }
+            }
+
+            for (const auto& flap : frontFlaps_) {
+                const auto i = flap.index;
+                if (invMass[i] == 0.f) continue;
+                V3& x = pos_[i];
+                const V3 delta{std::clamp(x.x, flap.left, flap.right) - x.x,
+                               std::clamp(x.y, flap.back, flap.front) - x.y, 0.f};
+                if (len2(delta) <= 1e-10f) continue;
+                x += delta;
+                contactMask_[i] |= 1u;
+                contactNorm_[i] += unitOr(delta, {});
             }
 
             for (std::uint32_t hI = 0; hI < nHip; ++hI) {

@@ -224,7 +224,11 @@ const Rest* SkeletonRest(RE::Actor* actor) {
             auto* node = root->GetObjectByName(RE::BSFixedString(kAxis[i]));
             if (!node) { all = false; break; }
             RE::NiTransform t = node->local;
-            for (auto* p = node->parent; p; p = p->parent) t = p->local * t;
+            int depth = 0;
+            for (auto* p = node->parent; p; p = p->parent) {
+                if (++depth > 128) { all = false; break; }
+                t = p->local * t;
+            }
             r.bind[i] = ToM34(t);
             if (!dc::finiteM(r.bind[i])) all = false;
         }
@@ -753,7 +757,9 @@ bool HasVisibleGeometry(RE::NiAVObject* obj, int depth = 0) {
 }
 
 bool IsHeldInHand(RE::NiAVObject* obj) {
+    int depth = 0;
     for (auto* p = obj ? obj->parent : nullptr; p; p = p->parent) {
+        if (++depth > 128) return true;
         const char* nm = p->name.c_str();
         if (!nm || !*nm) continue;
         if (_stricmp(nm, "WEAPON") == 0 || _stricmp(nm, "SHIELD") == 0 ||
@@ -776,7 +782,8 @@ int CarryingBone(RE::NiSkinInstance* skin) {
 }
 
 void GatherLocalSamples(RE::NiAVObject* obj, const dc::M34& toItem, int depth, std::vector<dc::V3>& pts,
-                        bool& anyWaiting, RE::NiPointer<RE::NiAVObject>& bone) {
+                        bool& anyWaiting, RE::NiPointer<RE::NiAVObject>& bone,
+                        RE::NiAVObject* root, bridge::ShapeScan& scan) {
     if (!obj || depth > 12 || pts.size() >= 1024 || obj->GetAppCulled() ||
         obj->GetFlags().any(RE::NiAVObject::Flag::kHidden)) {
         return;
@@ -784,6 +791,7 @@ void GatherLocalSamples(RE::NiAVObject* obj, const dc::M34& toItem, int depth, s
     dc::M34 cur = toItem.mul(ToM34(obj->local));
     if (auto* tri = obj->AsTriShape()) {
         const auto& grd = tri->GetGeometryRuntimeData();
+        if (grd.skinInstance && !bridge::CanScanShape(tri, root, &scan)) return;
         if (const int carry = CarryingBone(grd.skinInstance.get()); carry >= 0) {
             auto* b = grd.skinInstance->bones[carry];
             if (!bone) {
@@ -864,11 +872,11 @@ void GatherLocalSamples(RE::NiAVObject* obj, const dc::M34& toItem, int depth, s
         return;
     }
     if (auto* n = obj->AsNode()) {
-        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), cur, depth + 1, pts, anyWaiting, bone);
+        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), cur, depth + 1, pts, anyWaiting, bone, root, scan);
     }
 }
 
-void ComputeGearBox(GearItem& it) {
+void ComputeGearBox(GearItem& it, RE::NiAVObject* root, bridge::ShapeScan& scan) {
     it.tried = true;
     it.waitingReadback = false;
     auto* node = it.node.get();
@@ -884,11 +892,11 @@ void ComputeGearBox(GearItem& it) {
     bool anyWaiting = false;
     it.bone.reset();
     if (auto* n = node->AsNode()) {
-        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), dc::M34{}, 0, pts, anyWaiting, it.bone);
+        for (auto& c : n->GetChildren()) GatherLocalSamples(c.get(), dc::M34{}, 0, pts, anyWaiting, it.bone, root, scan);
     } else {
         dc::M34 invLocal{};
         if (dc::invertAffine(ToM34(node->local),invLocal))
-            GatherLocalSamples(node, invLocal, 0, pts, anyWaiting, it.bone);
+            GatherLocalSamples(node, invLocal, 0, pts, anyWaiting, it.bone, root, scan);
     }
     if (anyWaiting) {
         it.waitingReadback = true;
@@ -1240,10 +1248,11 @@ void BeginGather(ActorShell& a, RE::Actor* actor, const Config& cfg) {
 
 bool GatherSlice(ActorShell& a, std::size_t budget = kFrameBudget) {
     auto& g = *a.gather;
+    bridge::ShapeScan scan;
     std::size_t frameBytes = 0;
     while (g.idx < g.list.size() && frameBytes < budget && g.bytes < kMaxGatherBytes) {
         auto* tri = g.list[g.idx++].get();
-        if (!tri) continue;
+        if (!tri || (a.root && !bridge::CanScanShape(tri, a.root.get(), &scan))) continue;
         auto* skin = tri->GetGeometryRuntimeData().skinInstance.get();
         auto* part = skin ? bridge::CollisionPartition(skin->skinPartition.get()) : nullptr;
         auto* sdata = skin ? skin->skinData.get() : nullptr;
@@ -1416,6 +1425,7 @@ void ScanExtraGear(const ActorShell& a, RE::NiAVObject* o, int depth, std::uint3
 }
 
 void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::time_point now) {
+    bridge::ShapeScan scan;
     const auto& biped = actor->GetBiped(false);
     if (!biped) return;
     const auto& quiver = biped->objects[RE::BIPED_OBJECT::kQuiver];
@@ -1453,7 +1463,7 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
     }
     if (same) {
         for (auto& g : a.slotGear) {
-            if (g.waitingReadback) ComputeGearBox(g);
+            if (g.waitingReadback) ComputeGearBox(g, a.root.get(), scan);
         }
     } else {
         std::vector<GearItem> nextSlots;
@@ -1464,7 +1474,7 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
             auto old = std::find_if(a.slotGear.begin(), a.slotGear.end(),
                                     [&](const GearItem& g) { return g.node.get() == ptr && g.isBolt == isBolt; });
             if (old != a.slotGear.end()) {
-                if (old->waitingReadback) ComputeGearBox(*old);
+                if (old->waitingReadback) ComputeGearBox(*old, a.root.get(), scan);
                 nextSlots.push_back(std::move(*old));
             } else {
                 GearItem gi;
@@ -1476,7 +1486,7 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
                 gi.longWeapon=!isBp && (at(RE::BIPED_OBJECT::kTwoHandMelee) || at(RE::BIPED_OBJECT::kBow) ||
                                          at(RE::BIPED_OBJECT::kCrossbow));
                 gi.tag = a.nextTag++;
-                ComputeGearBox(gi);
+                ComputeGearBox(gi, a.root.get(), scan);
                 nextSlots.push_back(std::move(gi));
             }
         }
@@ -1487,7 +1497,7 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
     }
 
     for (auto& eg : a.extraGear) {
-        if (eg.waitingReadback) ComputeGearBox(eg);
+        if (eg.waitingReadback) ComputeGearBox(eg, a.root.get(), scan);
     }
 
     std::uint64_t heldMask = 0;
@@ -1520,7 +1530,7 @@ void MaintainGear(ActorShell& a, RE::Actor* actor, const Config& cfg, Clock::tim
                 gi.node.reset(n);
                 gi.isScabbard = isScb;
                 gi.tag = a.nextTag++;
-                ComputeGearBox(gi);
+                ComputeGearBox(gi, a.root.get(), scan);
                 nextExtra.push_back(std::move(gi));
             }
         }

@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace dcp::menu {
-enum class CapeState { Starting, Moving, Still, Failed };
+enum class CapeState { Starting, Moving, Still, Failed, Paused };
 
 struct LiveCape {
     std::uint32_t item = 0;
@@ -24,6 +24,7 @@ struct LiveStats {
     std::uint32_t cloaks = 0;
     std::uint32_t moving = 0;
     std::vector<LiveCape> playerCapes;
+    bool playerPausedInView = false;
     bool canDraw = true;
     std::string shellState = "none";
     std::uint32_t playerOuterGear = 0;

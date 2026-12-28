@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
-#include "pch.h"
+#include <spdlog/spdlog.h>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 #include "config.h"
 #include "point_text.h"
 
@@ -622,6 +625,8 @@ bool LoadConfig(Config& c) {
             else if (key == "basync") asBool(c.async);
             else if (key == "bplayer") asBool(c.player);
             else if (key == "bnpcs") asBool(c.npcs);
+            else if (key == "bpauseplayerfirstperson") asBool(c.pausePlayerFirstPerson);
+            else if (key == "bpausenpcfirstperson") asBool(c.pauseNPCFirstPerson);
             else if (key == "btakeoversmp") asBool(c.takeOverSMP);
             else if (key == "btakeoverstatic") asBool(c.takeOverStatic);
             else if (key == "bbuiltincapes") asBool(c.builtInCapes);
@@ -900,6 +905,9 @@ std::string ConfigText(const Config& c) {
       << "bAsync = " << b(c.async) << "\n"
       << "bPlayer = " << b(c.player) << "\n"
       << "bNPCs = " << b(c.npcs) << "\n"
+      << "; Pause cape physics in first person. Return to third person to resume.\n"
+      << "bPausePlayerFirstPerson = " << b(c.pausePlayerFirstPerson) << "\n"
+      << "bPauseNPCFirstPerson = " << b(c.pauseNPCFirstPerson) << "\n"
       << "bTakeOverSMP = " << b(c.takeOverSMP) << "\n"
       << "bTakeOverStatic = " << b(c.takeOverStatic) << "\n"
       << "bBuiltInCapes = " << b(c.builtInCapes) << "\n"

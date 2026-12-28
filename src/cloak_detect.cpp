@@ -3,6 +3,7 @@
 #include "pch.h"
 #include "cloak_detect.h"
 #include "cloak_layers.h"
+#include "vb_bridge.h"
 
 #include <array>
 #include <string_view>
@@ -236,14 +237,26 @@ bool MoreThanACape(const RE::NiSkinInstance* skin, std::uint32_t verts) {
     return limbs > 0.1 * verts;
 }
 
-bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeName) {
+bool IsDecal(const RE::BSShaderProperty* shader) {
+    using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+    return shader && shader->flags.any(Flag::kDecal, Flag::kDynamicDecal);
+}
+
+dc::layers::SkinBinding Binding(RE::BSTriShape* tri) {
+    const auto* skin = tri->GetGeometryRuntimeData().skinInstance.get();
+    return {tri, skin, skin ? skin->bones : nullptr, skin ? skin->boneWorldTransforms : nullptr};
+}
+
+bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeName,
+                     RE::NiAVObject* root, bridge::ShapeScan* scan) {
     if (!tri || tri->AsDynamicTriShape()) return false;
     if (tri->GetAppCulled() || tri->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return false;
     const auto& grd = tri->GetGeometryRuntimeData();
     auto* skin = grd.skinInstance.get();
     auto* part = skin ? skin->skinPartition.get() : nullptr;
-    if (!skin || !part || !skin->skinData || part->numPartitions == 0) return false;
-    if (!grd.shaderProperty) return false;
+    if (!skin || !part || !skin->skinData || !part->partitions.data() || !part->numPartitions ||
+        part->numPartitions > 256 || skin->skinData->GetBoneCount() > 1024) return false;
+    if (!grd.shaderProperty || IsDecal(grd.shaderProperty.get())) return false;
     const char* nm = tri->name.c_str();
     if (dc::layers::referenceBody(nm) || dc::layers::collisionHelper(nm) || IsExcludedShapeName(nm, cfg)) return false;
     if (auto* lit = netimmerse_cast<RE::BSLightingShaderProperty*>(grd.shaderProperty.get()); lit && lit->material &&
@@ -254,6 +267,7 @@ bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeNam
         if (feature == RE::BSShaderMaterial::Feature::kFaceGen || feature == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) return false;
     }
     if (requireCapeName && !IsCapeShapeName(nm, cfg)) return false;
+    if (root && !bridge::CanScanShape(tri, root, scan)) return false;
 
     std::uint32_t totalVerts = part->vertexCount;
     std::uint32_t totalTris = 0;
@@ -276,11 +290,14 @@ bool ValidCloakShape(RE::BSTriShape* tri, const Config& cfg, bool requireCapeNam
 }
 
 void CollectShapes(RE::NiAVObject* obj, int depth, const Config& cfg, bool requireCapeName,
-                   bool& sawHdt, std::vector<RE::BSTriShape*>& out) {
-    if (!obj || depth > 16 || out.size() >= 32) return;
+                   bool& sawHdt, std::vector<RE::BSTriShape*>& out, RE::NiAVObject* root = nullptr,
+                   bridge::ShapeScan* scan = nullptr) {
+    if (!obj || depth > 16 || out.size() > dc::layers::kMaxShapes) return;
     if (HasHdtExtraData(obj)) sawHdt = true;
     if (auto* tri = obj->AsTriShape()) {
-        if (ValidCloakShape(tri, cfg, requireCapeName)) {
+        if (ValidCloakShape(tri, cfg, requireCapeName, root, scan)) {
+            const auto binding = Binding(tri);
+            for (auto* seen : out) if (binding.sharesDraw(Binding(seen))) return;
             if (HasClothBones(tri)) sawHdt = true;
             out.push_back(tri);
         }
@@ -288,7 +305,7 @@ void CollectShapes(RE::NiAVObject* obj, int depth, const Config& cfg, bool requi
     }
     if (auto* node = obj->AsNode()) {
         for (auto& ch : node->GetChildren()) {
-            CollectShapes(ch.get(), depth + 1, cfg, requireCapeName, sawHdt, out);
+            CollectShapes(ch.get(), depth + 1, cfg, requireCapeName, sawHdt, out, root, scan);
         }
     }
 }
@@ -314,21 +331,31 @@ void OrderPrimaryFirst(std::vector<RE::BSTriShape*>& shapes) {
     sizes.reserve(shapes.size());
     for (auto* s : shapes) {
         const char* nm = s->name.c_str();
-        const bool trim=hasHide && (Has(nm,"furcollar") ||
+        const bool trim=hasHide && (Has(nm,"furcollar") || StartsWith(nm,"glow") ||
             (StartsWith(nm,"fur") && nm[3]>='0' && nm[3]<='9'));
-        sizes.push_back({triCountOf(s), trim || Has(nm, "shell") || Has(nm, "fur_") || Has(nm, "furcard")});
+        sizes.push_back({triCountOf(s), trim || Has(nm, "shell") || Has(nm, "fur_") || Has(nm, "furcard"),
+                         dc::layers::hideLayer(nm)});
     }
     const std::size_t best = dc::layers::primaryShape(sizes);
     if (best != 0) std::swap(shapes[0], shapes[best]);
 }
 
-std::uint64_t HashGroup(int slot, const std::vector<RE::BSTriShape*>& shapes) {
-    std::uint64_t h = 14695981039346656037ull ^ std::uint64_t(slot + 1);
-    for (auto* s : shapes) {
-        h ^= reinterpret_cast<std::uintptr_t>(s);
-        h *= 1099511628211ull;
-    }
-    return h;
+std::uint64_t HashGroup(const CloakGroup& group) {
+    std::array<std::uintptr_t, dc::layers::kMaxShapes> ids;
+    std::size_t n = 0;
+    for (const auto& shape : group.shapes) ids[n++] = reinterpret_cast<std::uintptr_t>(shape.get());
+    return dc::layers::groupKey(group.sourceKey, {ids.data(), n});
+}
+
+void RemoveShared(std::vector<RE::BSTriShape*>& shapes, const std::vector<CloakGroup>& groups) {
+    if (groups.empty()) return;
+    std::erase_if(shapes, [&](auto* tri) {
+        const auto binding = Binding(tri);
+        for (const auto& group : groups)
+            for (const auto& shape : group.shapes)
+                if (binding.sharesDraw(Binding(shape.get()))) return true;
+        return false;
+    });
 }
 
 }
@@ -403,6 +430,8 @@ void MeshPrint(RE::NiAVObject* obj, int depth, std::uint64_t& h) {
     if (!obj || depth > 16) return;
     const auto mix = [&h](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     if (auto* tri = obj->AsTriShape()) {
+        if (IsDecal(tri->GetGeometryRuntimeData().shaderProperty.get())) return;
+
         if (depth > 0) for (const char* c = tri->name.c_str(); c && *c; ++c) mix(static_cast<unsigned char>(*c));
         const auto* skin = tri->GetGeometryRuntimeData().skinInstance.get();
         const auto* part = skin ? skin->skinPartition.get() : nullptr;
@@ -446,7 +475,9 @@ int HideSecondCopies(RE::Actor* actor, const Config& cfg) {
 
 void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& out) {
     out.clear();
-    if (!actor) return;
+    auto* root = actor ? actor->Get3D(false) : nullptr;
+    if (!root) return;
+    bridge::ShapeScan scan;
     const auto& biped = actor->GetBiped(false);
     if (!biped) return;
 
@@ -510,7 +541,8 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
 
         bool sawHdt = false;
         shapes.clear();
-        CollectShapes(part, 0, cfg, false, sawHdt, shapes);
+        CollectShapes(part, 0, cfg, false, sawHdt, shapes, root, &scan);
+        RemoveShared(shapes, out);
         if (shapes.empty()) continue;
         const bool allowed = sawHdt ? cfg.takeOverSMP : cfg.takeOverStatic;
         if (!allowed) continue;
@@ -521,9 +553,8 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         }
         if (same) {
             for (auto* sh : shapes) {
-                const bool known = std::any_of(same->shapes.begin(), same->shapes.end(),
-                                               [sh](const auto& p) { return p.get() == sh; });
-                if (!known) same->shapes.emplace_back(sh);
+                if (same->shapes.size() > dc::layers::kMaxShapes) break;
+                same->shapes.emplace_back(sh);
             }
             same->hasSMP |= sawHdt;
             continue;
@@ -543,16 +574,16 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         out.push_back(std::move(g));
     }
 
+    std::erase_if(out, [](const auto& g) { return g.shapes.size() > dc::layers::kMaxShapes; });
     for (auto& g : out) {
-        shapes.clear();
-        for (const auto& p : g.shapes) shapes.push_back(p.get());
-        g.key = HashGroup(g.bipedSlot, shapes);
-        g.key ^= fitKey(g.set);
+        g.sourceKey = std::uint64_t(g.bipedSlot + 1) ^ fitKey(g.set);
+        g.sourceKey ^= reinterpret_cast<std::uintptr_t>(g.item) * 0x94d049bb133111ebull;
 
         const auto& body=biped->objects[int(RE::BIPED_OBJECT::kBody)];
-        g.key ^= reinterpret_cast<std::uintptr_t>(body.partClone.get())*1099511628211ull;
-        g.key ^= reinterpret_cast<std::uintptr_t>(body.addon)*0x9e3779b97f4a7c15ull;
-        if (auto* base=actor->GetActorBase(); base && base->GetSex()==RE::SEX::kFemale) g.key ^= 1;
+        g.sourceKey ^= reinterpret_cast<std::uintptr_t>(body.partClone.get())*1099511628211ull;
+        g.sourceKey ^= reinterpret_cast<std::uintptr_t>(body.addon)*0x9e3779b97f4a7c15ull;
+        if (auto* base=actor->GetActorBase(); base && base->GetSex()==RE::SEX::kFemale) g.sourceKey ^= 1;
+        g.key = HashGroup(g);
     }
 
     if (cfg.builtInCapes) {
@@ -563,8 +594,9 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
         if (auto* part = bo.partClone.get(); part && firstSighting(part)) {
             bool sawHdt = false;
             shapes.clear();
-            CollectShapes(part, 0, cfg, true, sawHdt, shapes);
-            if (!shapes.empty()) {
+            CollectShapes(part, 0, cfg, true, sawHdt, shapes, root, &scan);
+            RemoveShared(shapes, out);
+            if (!shapes.empty() && shapes.size() <= dc::layers::kMaxShapes) {
                 const bool allowed = sawHdt ? cfg.takeOverSMP : cfg.takeOverStatic;
                 if (allowed) {
                     OrderPrimaryFirst(shapes);
@@ -577,9 +609,10 @@ void FindCloaks(RE::Actor* actor, const Config& cfg, std::vector<CloakGroup>& ou
                     g.layered = blockedOuter || std::any_of(out.begin(), out.end(), [](const CloakGroup& o) { return !o.builtIn; });
 
                     if (g.layered && g.hasSMP && set.bodyShell && (set.sim.faceContacts || AnyHide(cfg))) return;
-                    g.key = HashGroup(kBodyIdx, shapes) ^ (g.layered ? 0x9E3779B97F4A7C15ull : 0ull);
-                    g.key ^= fitKey(g.set);
+                    g.sourceKey = std::uint64_t(kBodyIdx + 1) ^ reinterpret_cast<std::uintptr_t>(bo.item) ^ (g.layered ? 0x9E3779B97F4A7C15ull : 0ull);
+                    g.sourceKey ^= fitKey(g.set);
                     for (auto* sh : shapes) g.shapes.emplace_back(sh);
+                    g.key = HashGroup(g);
                     out.push_back(std::move(g));
                 }
             }
@@ -591,7 +624,7 @@ bool ModelCape(RE::NiAVObject* model, bool builtIn, const Config& cfg, CloakGrou
     std::vector<RE::BSTriShape*> shapes;
     bool sawHdt = false;
     CollectShapes(model, 0, cfg, builtIn, sawHdt, shapes);
-    if (shapes.empty()) return false;
+    if (shapes.empty() || shapes.size() > dc::layers::kMaxShapes) return false;
     OrderPrimaryFirst(shapes);
     out.hasSMP |= sawHdt;
     out.builtIn = builtIn;

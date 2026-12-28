@@ -17,7 +17,6 @@ constexpr int kIters = 6;
 constexpr float kTeleportDist = 80.0f;
 constexpr float kTeleportSpeed = 8000.0f;
 constexpr float kMaxSpeed = 500.0f;
-constexpr float kMaxFrameAccel = 1600.0f;
 constexpr float kMaxTurnRate = 9.0f;
 constexpr float kMaxAngAccel = 45.0f;
 constexpr float kLinInertia = 1.0f;
@@ -26,8 +25,6 @@ constexpr float kBobInertia = 1.0f;
 constexpr float kBobSmooth = 0.025f;
 constexpr float kMaxBobSpeed = 420.0f;
 constexpr float kMaxBobAccel = 2500.0f;
-constexpr float kVelWindow = 0.09f;
-constexpr float kVelSmooth = 0.08f;
 constexpr float kAngWindow = 0.04f;
 constexpr float kAngSmooth = 0.025f;
 constexpr float kPointRadius = 1.5f;
@@ -442,12 +439,8 @@ void RigSim::reset() {
     land_ = fastZ_ = usedZ_ = 0.0f;
     hasPrev_ = false;
     resync_ = false;
-    hasVel_ = false;
     hasBob_ = false;
-    histCount_ = 0;
-    velSmooth_ = {};
-    angSmooth_ = {};
-    prevAngVel_ = {};
+    motion_ = {};
     bobVel_ = {};
 }
 
@@ -482,106 +475,26 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
         prevRef_ = ref;
         hasPrev_ = true;
     }
-    if (resync) velSmooth_ = {};
 
     const V3 org = ref.trans();
     const bool teleported = len(org - prevRef_.trans()) > std::max(kTeleportDist, kTeleportSpeed * dt);
     if (teleported || resync) {
-        histCount_ = 0;
-        hasVel_ = false;
+        motion_ = {};
         hasBob_ = false;
         bobVel_ = {};
-        angSmooth_ = {};
-        prevAngVel_ = {};
     }
-    V3 rotVec{};
-    if (!teleported) {
-        const Basis pb = basisOf(prevRef_);
-        float r[3][3];
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) r[i][j] = dot(basis.c[i], pb.c[j]);
-        const float ang = std::acos(std::clamp((r[0][0] + r[1][1] + r[2][2] - 1.0f) * 0.5f, -1.0f, 1.0f));
-        if (ang > 1e-6f && ang < 3.1f) {
-            rotVec = unitOr({r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]}, {0, 0, 1}) * ang;
-        }
-    }
-    for (int k = kHist - 1; k > 0; --k) {
-        histPos_[k] = histPos_[k - 1];
-        histRot_[k] = histRot_[k - 1];
-        histDt_[k] = histDt_[k - 1];
-    }
+    const V3 rotVec = teleported ? V3{} : FrameMotion::turn(basis.c, basisOf(prevRef_).c);
     M34 invRoot{};
     const bool useRoot = in.hasRoot && finiteM(in.rootWorld) && invertAffine(in.rootWorld, invRoot);
-    histPos_[0] = useRoot ? in.rootWorld.trans() : org;
-    histRot_[0] = rotVec;
-    histDt_[0] = dt;
-    histCount_ = std::min(histCount_ + 1, kHist);
-
-    V3 dVel{};
-    if (histCount_ >= 2) {
-        const int nd = histCount_ - 1;
-        if (nd >= 3) {
-            float var[2] = {0.0f, 0.0f};
-            for (int al = 0; al < 2; ++al) {
-                V3 mv{}, mw{};
-                for (int j = 0; j < nd; ++j) {
-                    const float inv = 1.0f / std::max(histDt_[j + al], 1e-4f);
-                    mv += (histPos_[j] - histPos_[j + 1]) * inv;
-                    mw += histRot_[j] * (60.0f * inv);
-                }
-                mv *= 1.0f / float(nd);
-                mw *= 1.0f / float(nd);
-                for (int j = 0; j < nd; ++j) {
-                    const float inv = 1.0f / std::max(histDt_[j + al], 1e-4f);
-                    var[al] += len2((histPos_[j] - histPos_[j + 1]) * inv - mv) + len2(histRot_[j] * (60.0f * inv) - mw);
-                }
-            }
-            if (var[1] < var[0] * 0.8f) lagged_ = true;
-            else if (var[0] < var[1] * 0.8f) lagged_ = false;
-        }
-        const int al = lagged_ ? 1 : 0;
-        int m = 0;
-        float T = 0.0f;
-        while (m < nd && T < kVelWindow) {
-            T += histDt_[m + al];
-            ++m;
-        }
-        int mAng = 0;
-        float TAng = 0.0f;
-        V3 rotSum{};
-        while (mAng < nd && TAng < kAngWindow) {
-            TAng += histDt_[mAng + al];
-            rotSum += histRot_[mAng];
-            ++mAng;
-        }
-        const float invT = 1.0f / std::max(T, 1e-4f);
-        const float invTAng = 1.0f / std::max(TAng, 1e-4f);
-        const V3 vWin = (histPos_[0] - histPos_[m]) * invT;
-        const V3 wWin = rotSum * invTAng;
-        if (!hasVel_) {
-            velSmooth_ = vWin;
-            angSmooth_ = wWin;
-            prevAngVel_ = wWin;
-            hasVel_ = true;
-        } else {
-            const V3 prev = velSmooth_;
-            velSmooth_ = velSmooth_ + (vWin - velSmooth_) * (1.0f - std::exp(-dt / kVelSmooth));
-            angSmooth_ = angSmooth_ + (wWin - angSmooth_) * (1.0f - std::exp(-dt / kAngSmooth));
-            dVel = velSmooth_ - prev;
-            const float dl = len(dVel), lim = kMaxFrameAccel * dt;
-            if (dl > lim) dVel *= lim / dl;
-        }
-    } else {
-        angSmooth_ = {};
-        prevAngVel_ = {};
-    }
-    const V3 frameVelL = toBody(basis, velSmooth_) * invS;
+    const V3 previousTurn = motion_.turnRate;
+    V3 dVel = motion_.update(useRoot ? in.rootWorld.trans() : org, rotVec, dt, kAngWindow, kAngSmooth, kMaxTurnRate);
+    const V3 frameVelL = toBody(basis, motion_.velocity) * invS;
 
     V3 dBobW{};
     if (useRoot) {
         const V3 bob = invRoot.point(org);
         if (hasBob_ && !teleported) {
-            const float dtPair = std::max((lagged_ && histCount_ >= 2) ? histDt_[1] : dt, 1e-4f);
+            const float dtPair = motion_.poseTime();
             const V3 vRaw = (bob - bobPrev_) * (1.0f / dtPair);
             if (len(in.rootWorld.vec(vRaw)) > kMaxBobSpeed) {
                 bobVel_ = {};
@@ -609,11 +522,11 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     if (teleported || resync || (!inAirEff && land_ < 0.01f)) land_ = 0.0f;
     const float landed = inAirEff ? 0.0f : land_ * land_;
     {
-        const float slowZ = velSmooth_.z + (hasBob_ ? in.rootWorld.vec(bobVel_).z : 0.0f);
-        if (teleported || resync || histCount_ < 2) {
+        const float slowZ = motion_.velocity.z + (hasBob_ ? in.rootWorld.vec(bobVel_).z : 0.0f);
+        if (teleported || resync || motion_.count < 2) {
             fastZ_ = usedZ_ = slowZ;
         } else {
-            const float dtPair = std::max(lagged_ ? histDt_[1] : dt, 1e-4f);
+            const float dtPair = motion_.poseTime();
             fastZ_ += ((org.z - prevRef_.trans().z) / dtPair - fastZ_) * (1.0f - std::exp(-dt / kLandSmooth));
             if (landed > 0.0f) {
                 const float lim = kMaxLandAccel * dt;
@@ -626,21 +539,11 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
             }
         }
     }
-    V3 frameVel = velSmooth_;
-    if (landed > 0.0f) frameVel.z += (usedZ_ - velSmooth_.z) * landed;
+    V3 frameVel = motion_.velocity;
+    if (landed > 0.0f) frameVel.z += (usedZ_ - motion_.velocity.z) * landed;
 
-    V3 omegaApp = angSmooth_;
-    {
-        const float omLen = len(omegaApp);
-        if (omLen > kMaxTurnRate) omegaApp *= kMaxTurnRate / omLen;
-    }
-    V3 dOmega = omegaApp - prevAngVel_;
-    {
-        const float dLim = kMaxAngAccel * dt;
-        const float dl = len(dOmega);
-        if (dl > dLim && dl > 1e-6f) dOmega *= dLim / dl;
-    }
-    prevAngVel_ = omegaApp;
+    const V3 omegaApp = motion_.turnRate;
+    const V3 dOmega = FrameMotion::limited(omegaApp - previousTurn, kMaxAngAccel * dt);
 
     V3 turnAxis{0, 0, 1};
     float turnRate = len(omegaApp);
@@ -746,10 +649,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                 if (!gearInnerY(gears[g], rest_[i], gm, ft, yIn, yOut, w)) continue;
                 if (!dense_) w *= 1.0f - smoothstep(0.35f, 0.7f, drop_[i]);
                 if (horseParts) w *= mountGrip((spineZ_-rest_[i].z)/invS);
-                if (w <= 0.0f) continue;
-                const float y = std::max(rest_[i].y, yIn + kPointRadius * invS);
-                holdY_[i] = holdW_[i] > 0.0f ? std::max(holdY_[i], y) : y;
-                holdW_[i] = std::max(holdW_[i], w);
+                mergeGearHold(rest_[i].y, yIn + kPointRadius * invS, w, holdW_[i], holdY_[i]);
             }
         }
     }
@@ -791,7 +691,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
     const float lying = lieHold_;
 
     const float settle = dense_ && steadyShoulders_ ?
-        0.22f * clamp01((clampZ_ - spineZ_) * .125f) * clamp01(1.f - len(velSmooth_) / 60.f) : 0.f;
+        0.22f * clamp01((clampZ_ - spineZ_) * .125f) * clamp01(1.f - len(motion_.velocity) / 60.f) : 0.f;
     const float dampAir = std::exp(-(0.2f * p.damping + 0.45f * p.wetDamping * wet + kLieDamp * lying + settle) * h);
     const float dampWater = std::exp(-(p.waterDrag * 0.35f) * h);
 
@@ -1192,7 +1092,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
                         const float u=dot(rel,horseForward);
                         const float h=dot(rel,horseUp);
                         const float along=(57.f-drop*.93f)*invS;
-                        const float settle=1.f-.7f*smoothstep(50.f,260.f,len(velSmooth_));
+                        const float settle=1.f-.7f*smoothstep(50.f,260.f,len(motion_.velocity));
                         const float width=std::copysign(side,across)*invS;
                         const float fall=std::max(0.f,absX-10.f);
                         const float z=crown->r-(20.f*(1.f-std::cos(std::min(fall/20.f,1.57f)))+
@@ -1388,7 +1288,7 @@ void RigSim::step(float dt, const FrameInput& in, const SimParams& p, StepStats&
             ++nh;
         }
         stats.hemOut = nh ? hem / float(nh) : 0.0f;
-        stats.bodySpeed = len(velSmooth_);
+        stats.bodySpeed = len(motion_.velocity);
         stats.airSpeed = airMag;
     }
     stats.maxStretch = maxSt;

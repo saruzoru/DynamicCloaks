@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cloth_mesh.h"
+#include "frame_motion.h"
 #include "torso_shell.h"
 
 #include <algorithm>
@@ -200,23 +201,13 @@ public:
     bool initialized() const { return init_; }
 
 private:
-    static constexpr int kHist = 8;
-
     const ClothMesh* mesh_ = nullptr;
     bool init_ = false;
     bool hasPrev_ = false;
     bool resync_ = false;
     bool pinValid_ = false;
-    bool hasVel_ = false;
     M34 prevRef_{};
-    V3 histPos_[kHist]{};
-    V3 histRot_[kHist]{};
-    float histDt_[kHist]{};
-    int histCount_ = 0;
-    V3 velSmooth_{};
-    V3 angSmooth_{};
-    V3 prevAngVel_{};
-    bool lagged_ = true;
+    FrameMotion motion_{};
     V3 bobPrev_{};
     V3 bobVel_{};
     bool hasBob_ = false;
@@ -234,6 +225,11 @@ private:
     std::vector<V3> norm_;
     float clampHeight_ = kClampLow - 1.0f;
     std::vector<float> shoulderMotion_, steadyMass_;
+    struct FrontFlap {
+        std::uint32_t index;
+        float left, right, back, front;
+    };
+    std::vector<FrontFlap> frontFlaps_;
     std::vector<V3> pinPrev_;
     std::vector<V3> pinCur_;
     std::vector<Capsule> curCaps_;

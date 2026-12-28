@@ -32,8 +32,8 @@ V3 heldLimbPush(V3 prior, V3 axis, V3 radial, V3 d, float distance, float radius
         const auto tangent = unitOr(radial - prior * cosine, side);
         const auto n = prior * bound + tangent * std::sqrt(std::max(0.f, 1.f - bound * bound));
         const auto push = n * radius - d;
-        if (len2(push) <= limit * limit) return push;
-        if (radius - distance >= limit) return unitOr(push, radial) * limit;
+
+        return len2(push) <= limit * limit ? push : unitOr(push, radial) * limit;
     }
     return radial * std::min(radius - distance, limit);
 }
@@ -178,7 +178,7 @@ bool SheetSim::init(const ClothMesh* mesh) {
         hLimb_[k].assign(n, V3{});
     }
     hHeld_.assign(n, 0);
-    heldLimb_.assign(n, 0);
+    heldLimbs_.assign(n, 0);
     collarOff_.assign(n, V3{});
     hint_.assign(n, 0);
     shellId_ = 0;
@@ -422,8 +422,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
         for (const GearLocal& pg : gears) {
             float yIn, yOut, w;
             if (!gearInnerY(pg, home, gearMargin, feath, yIn, yOut, w)) continue;
-            homeY = std::max(homeY, yIn);
-            gearW = std::max(gearW, w);
+            mergeGearHold(home.y, yIn, w, gearW, homeY);
         }
         if (mounted) gearW *= mountGrip((grid_.spineZ()-rest.z)/invS);
         if (gearW > 0.0f) {
@@ -453,7 +452,7 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
 
         const V3 beforeLimbs = fin;
         float mountRoom = maxPush;
-        std::uint8_t soleLimb = 0;
+        std::uint64_t limbs = 0;
         for (const CapLocal& c : caps) {
             if (c.mount) {
                 if (mountRoom <= 0.f) continue;
@@ -465,7 +464,6 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
                 if (len2(advance)<1e-10f) continue;
                 fin+=advance;
                 mountRoom-=len(advance);
-                soleLimb = 255;
                 ++touching;
                 continue;
             }
@@ -482,17 +480,19 @@ void SheetSim::step(float dt, const FrameInput& in, const SimParams& p, StepStat
             if (actorInWater && nrm.y > 0.05f) {
                 nrm = unitOr({nrm.x, -std::max(std::fabs(nrm.y), 0.35f), nrm.z}, {0.0f, -1.0f, 0.0f});
             }
-            const auto slot = std::uint8_t(&c - caps.data() + 1);
-            soleLimb = soleLimb ? 255 : slot;
-            if (held && hHeld_[i] && soleLimb == slot && heldLimb_[i] == slot &&
-                !actorInWater && !in.manualFit && dl < .5f * R && len2(hLimb_[0][i]) > .16f * R * R) {
-                fin += heldLimbPush(hLimb_[0][i], ab, nrm, d, dl, R, maxPush);
+            const auto slot = std::size_t(&c - caps.data());
+            const auto bit = slot < 64 ? std::uint64_t(1) << slot : 0;
+            limbs |= bit;
+
+            if (held && hHeld_[i] && (heldLimbs_[i] & bit) && !actorInWater &&
+                dl < .5f * R && len2(hLimb_[0][i]) > .16f * R * R) {
+                fin += heldLimbPush(out_[i] - hipPush_[i] - cl, ab, nrm, d, dl, R, maxPush);
             } else {
                 fin += nrm * std::min(R - dl, maxPush);
             }
             ++touching;
         }
-        heldLimb_[i] = soleLimb == 255 ? 0 : soleLimb;
+        heldLimbs_[i] = limbs;
 
         V3 hpW{};
         float hpFl = 0.0f;

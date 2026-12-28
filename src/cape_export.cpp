@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "cape_export.h"
+#include "cloak_layers.h"
 
 #include "dynamic_cloaks_cape_api.h"
 #include "vb_bridge.h"
@@ -12,7 +13,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::int64_t kWantMs = 10000;
-constexpr std::uint32_t kMaxShapes = 8;
+constexpr auto kMaxShapes = dc::layers::kMaxShapes;
 
 struct Record {
     const bridge::CloakInstance* inst = nullptr;

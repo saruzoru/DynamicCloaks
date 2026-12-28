@@ -107,22 +107,22 @@ HRESULT ReadStaging(ID3D11DeviceContext* ctx, ID3D11Buffer* staging, UINT mapFla
 
 void* BeginStagingRead(void* src, std::string& why) { return CopyToStaging(src, why); }
 
-dc::vbq::ReadPoll PollStagingRead(void* token, bool wait, std::vector<std::uint8_t>& out, std::string& why) {
+dc::vbq::ReadPoll PollStagingRead(void* token, bool finalTry, std::vector<std::uint8_t>& out, std::string& why) {
     auto* ctx = GetD3D();
     if (!ctx) {
         why = "no D3D11 context";
         return dc::vbq::ReadPoll::kFailed;
     }
-    if (wait) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed)) {
-            spdlog::warn("render hook: a GPU readback was still not ready after the poll limit; waiting for it once (logged once)");
-        }
-    }
-    const UINT flags = wait ? 0u : UINT(D3D11_MAP_FLAG_DO_NOT_WAIT);
-    const HRESULT hr = ReadStaging(ctx, static_cast<ID3D11Buffer*>(token), flags, out);
+    const HRESULT hr = ReadStaging(ctx, static_cast<ID3D11Buffer*>(token), D3D11_MAP_FLAG_DO_NOT_WAIT, out);
     if (SUCCEEDED(hr)) return dc::vbq::ReadPoll::kDone;
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && !wait) return dc::vbq::ReadPoll::kPending;
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        if (!finalTry) return dc::vbq::ReadPoll::kPending;
+        why = "GPU readback timed out";
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            spdlog::warn("render hook: GPU readback timed out, skipping the mesh (logged once)");
+        return dc::vbq::ReadPoll::kFailed;
+    }
     why = std::format("Map staging failed (0x{:08X})", static_cast<std::uint32_t>(hr));
     return dc::vbq::ReadPoll::kFailed;
 }

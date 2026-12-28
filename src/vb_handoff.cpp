@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 #include "vb_handoff.h"
 
+#include <algorithm>
 #include <deque>
 #include <utility>
 
@@ -79,15 +80,15 @@ void PumpReadbacks(const ReadOps& ops, FlushStats& st) {
         if (Abandoned(f.r)) {
             ++st.readCancels;
         } else {
-            const bool wait = f.polls >= ops.maxPolls;
+            const bool finalTry = f.polls >= ops.maxPolls;
             std::vector<std::uint8_t> out;
             std::string why;
-            const ReadPoll res = ops.poll(f.token, wait, out, why);
-            if (res == ReadPoll::kPending && !wait) {
+            const ReadPoll res = ops.poll(f.token, finalTry, out, why);
+            if (res == ReadPoll::kPending && !finalTry) {
                 ++f.polls;
                 keep = true;
             } else {
-                if (res == ReadPoll::kPending && why.empty()) why = "copy still not readable after waiting";
+                if (res == ReadPoll::kPending && why.empty()) why = "GPU readback timed out";
                 Finish(*f.r, res == ReadPoll::kDone, std::move(out), std::move(why));
                 ++st.readbacks;
             }
@@ -157,16 +158,29 @@ void Queue::publish(const std::uint8_t* data, std::size_t size) {
 }
 
 void PublishTogether(const std::vector<Packet>& packets) {
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(packets.size());
+    std::vector<const Packet*> order;
+    order.reserve(packets.size());
     for (const auto& p : packets) {
-        locks.emplace_back(Access::Producer(*p.queue));
-        Access::Build(*p.queue).assign(p.data, p.data + p.size);
+        if (!p.size) continue;
+        if (!p.queue || !p.data || p.size > UINT32_MAX) return;
+        order.push_back(&p);
+    }
+    if (order.empty()) return;
+    std::sort(order.begin(), order.end(), [](const Packet* a, const Packet* b) {
+        return a->queue == b->queue ? a > b : std::less<Queue*>{}(a->queue, b->queue);
+    });
+    order.erase(std::unique(order.begin(), order.end(), [](const Packet* a, const Packet* b) {
+        return a->queue == b->queue;
+    }), order.end());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(order.size());
+    for (const auto* p : order) {
+        locks.emplace_back(Access::Producer(*p->queue));
+        Access::Build(*p->queue).assign(p->data, p->data + p->size);
     }
     std::lock_guard lk(Mx());
-    for (const auto& p : packets) {
-        if (p.size && !Access::Closed(*p.queue)) Access::Pending(*p.queue).swap(Access::Build(*p.queue));
-    }
+    for (const auto* p : order) if (Access::Closed(*p->queue)) return;
+    for (const auto* p : order) Access::Pending(*p->queue).swap(Access::Build(*p->queue));
 }
 
 std::shared_ptr<Queue> Open(void* target, ReleaseFn release, std::uint32_t offset) {
@@ -179,6 +193,28 @@ std::shared_ptr<Queue> Open(void* target, ReleaseFn release, std::uint32_t offse
 void Close(Queue& q) {
     std::lock_guard lk(Mx());
     Access::Closed(q) = true;
+}
+
+namespace {
+std::uint32_t ReleaseClosed(bool direct) {
+    std::vector<std::shared_ptr<Queue>> dead;
+    {
+        std::lock_guard lk(Mx());
+        std::erase_if(Registry(), [&](const auto& q) {
+            if (!Access::Closed(*q)) return false;
+            if (!Access::Pending(*q).empty() && (!direct || q.use_count() != 1)) return false;
+            dead.push_back(q);
+            return true;
+        });
+    }
+    for (const auto& q : dead) Access::Release(*q);
+    return std::uint32_t(dead.size());
+}
+}
+
+std::uint32_t ReleaseClosedDirect() {
+    std::lock_guard cl(ConsumerMx());
+    return ReleaseClosed(true);
 }
 
 Readback::~Readback() {
@@ -219,23 +255,7 @@ FlushStats Flush(const UploadFn& upload, const ReadOps& read) {
     for (auto& r : fresh) queued.push_back(std::move(r));
     fresh.clear();
     PumpReadbacks(read, st);
-    std::vector<std::shared_ptr<Queue>> dead;
-    {
-        std::lock_guard lk(Mx());
-        auto& reg = Registry();
-        for (auto it = reg.begin(); it != reg.end();) {
-            if (Access::Closed(**it) && Access::Pending(**it).empty()) {
-                dead.push_back(std::move(*it));
-                it = reg.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    for (auto& q : dead) {
-        Access::Release(*q);
-        ++st.released;
-    }
+    st.released = ReleaseClosed(false);
     work.clear();
     return st;
 }

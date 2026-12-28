@@ -25,10 +25,24 @@ cmake --build build --target DynamicCloaks -j 1
 
 Place `build/DynamicCloaks.dll` and `DynamicCloaks.ini` in `SKSE/Plugins` under the Data directory.
 
+## First person
+
+Open **F1 > Dynamic Cloaks > NPCs & performance > Pause physics in first person**.
+**My cape** starts checked. **NPC capes** starts unchecked. Physics resumes when you return to third person.
+
+The same settings are in `DynamicCloaks.ini`. Use `1` to pause and `0` to keep moving.
+
+```ini
+[General]
+bPausePlayerFirstPerson = 1
+bPauseNPCFirstPerson = 0
+```
+
 ## Cape Studio
 
 Press F1 and choose **Dynamic Cloaks > Cape Studio > Open Cape Studio**.
 Closing the F1 menu closes the studio. Reopen it to continue editing.
+At 1280 × 720, scroll inside the settings panel to reach the lower controls.
 
 Select a cape and armour. Turn off **Force global** to use individual fits.
 Choose **Open fitting**. Select **Over armour** or **Tuck under**.

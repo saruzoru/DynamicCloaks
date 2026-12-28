@@ -5,6 +5,7 @@
 #include "mv_game.h"
 
 #include "cloak_mv.h"
+#include "cloak_layers.h"
 #include "render_hook.h"
 
 #include <d3d11.h>
@@ -23,7 +24,8 @@
 
 namespace dcp::mvg {
 namespace {
-constexpr std::size_t kMaxShapes = 24;
+constexpr std::size_t kNormalBudget = 24;
+constexpr std::size_t kMaxShapes = dc::layers::kMaxShapes;
 constexpr float kJump = 256.0f;
 constexpr float kPull = 0.05f;
 constexpr float kTolerance = 0.15f;
@@ -710,6 +712,12 @@ RegResult Register(ShapeDesc&& d) {
             spdlog::info("motion vectors: '{}' not registered (index {} of {} vertices)", d.label, i, d.vertexCount);
             return RegResult::kNever;
         }
+    State& s = S();
+
+    if (!d.player) {
+        std::lock_guard lk(s.m);
+        if (s.shapes.size() >= kNormalBudget && !s.shapes.contains(d.vb)) return RegResult::kFull;
+    }
     auto e = std::make_unique<Entry>();
     e->vb = d.vb;
     e->label = std::move(d.label);
@@ -724,12 +732,12 @@ RegResult Register(ShapeDesc&& d) {
     e->bones = std::move(d.bones);
     e->s2b = std::move(d.skinToBone);
     Decode(*e, d.bytes, e->gpuPos);
-    State& s = S();
     std::unique_ptr<Entry> evicted;
     std::lock_guard lk(s.m);
-    if (s.shapes.size() >= kMaxShapes && !s.shapes.count(e->vb)) {
+    const auto limit = e->player ? kMaxShapes : kNormalBudget;
+    if (s.shapes.size() >= limit && !s.shapes.count(e->vb)) {
         if (!e->player) {
-            if (s.lastNote.empty()) s.lastNote = std::format("more than {} cloak shapes", kMaxShapes);
+            if (s.lastNote.empty()) s.lastNote = std::format("more than {} cloak shapes", limit);
             return RegResult::kFull;
         }
         for (auto it = s.shapes.begin(); it != s.shapes.end(); ++it) {

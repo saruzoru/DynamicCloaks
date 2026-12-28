@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 #include "cloth_mesh.h"
+#include "fur_shell.h"
 
 #include <algorithm>
 #include <cmath>
@@ -568,6 +569,69 @@ void bindRide(ClothMesh& mesh,const std::vector<V3>& pos) {
     }
 }
 
+struct PeltSheet {
+    enum : std::uint8_t { Edge=1, Tip=2 };
+    std::vector<V3> middle;
+    std::vector<std::uint8_t> rim;
+    std::size_t front=0;
+
+    bool find(const std::vector<ShapeMeshInput>& shapes) {
+        const auto& base=shapes.front();
+        const auto n=base.pos.size();
+        if (n<12 || n>65535) return false;
+        bool paired=false,verified=false;
+        for (std::size_t si=1;si<shapes.size();++si) {
+            const auto& s=shapes[si];
+            if (s.hideVertex.size()!=s.pos.size() || (s.pos.size()!=n && s.pos.size()!=4*n)) continue;
+            std::vector<FurLink> links;
+            if (!MatchFurShell(base,s,links) || links.empty() || !links.front().winding) return false;
+            for (std::size_t i=0;i<links.size();++i)
+                if (links[i].primary!=s.hideVertex[i]) return false;
+            paired=s.pos.size()==n;
+            verified=true;
+            break;
+        }
+        if (!verified) return false;
+        const auto size=paired ? n/2 : n;
+        float lo=base.pos[0].z,hi=lo;
+        for (std::size_t i=0;i<size;++i) {
+            lo=std::min(lo,base.pos[i].z);
+            hi=std::max(hi,base.pos[i].z);
+        }
+        if (!(hi-lo>=8.f)) return false;
+        std::size_t left=0,right=0,back=0;
+        for (std::size_t i=0;i<size;++i) {
+            const V3 p=base.pos[i];
+            if (p.z>hi-.3f*(hi-lo)) continue;
+            if (p.y>4.f && p.x< -3.f) ++left;
+            if (p.y>4.f && p.x>3.f) ++right;
+            if (p.y< -4.f) ++back;
+        }
+        if (std::min(left,right)<std::max<std::size_t>(2,size/24) || back<std::max<std::size_t>(3,size/12)) return false;
+        if (!paired) return true;
+
+        const auto& ids=base.indices;
+        while (front<ids.size() && ids[front]<size) ++front;
+        rim.resize(size);
+        for (std::size_t i=2*front;i<ids.size();i+=6) {
+            rim[ids[i]]=Edge;
+            rim[std::min(ids[i+1],ids[i+2])]=Edge;
+        }
+        std::size_t wide=0;
+        middle.resize(size);
+        for (std::size_t i=0;i<size;++i) {
+            const auto a=base.pos[i], b=base.pos[i+size];
+            const float d=len2(a-b);
+            if (!(d<1.5f*1.5f)) return false;
+
+            const bool tip=rim[i] && d>.6f*.6f;
+            if (tip) { rim[i]=Tip; ++wide; }
+            middle[i]=tip ? b : (a+b)*.5f;
+        }
+        return wide<=std::max<std::size_t>(1,size/20);
+    }
+};
+
 }
 
 constexpr float kStapleEase = 12.0f;
@@ -602,6 +666,8 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     restSkinPos.clear();
     proxySkin.clear();
     hasLiveSkin = false;
+    wrappedPelt = false;
+    peltOffset.clear();
     freeWeight.clear();
     staple.clear();
     invMass.clear();
@@ -641,10 +707,15 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
 
     const auto& primary = inputs[0];
     const std::size_t nPrimary = primary.pos.size();
+    PeltSheet pelt;
+    wrappedPelt=pelt.find(inputs);
+    const bool pairedPelt=wrappedPelt && !pelt.middle.empty();
 
     constexpr float kWeldEps = 2e-3f;
     constexpr float kWeldEps2 = kWeldEps * kWeldEps;
-    const float invWeld = 1.0f / 0.05f;
+    constexpr float kPeltSeam = .15f;
+    const float invWeld = 1.0f / (pairedPelt ? kPeltSeam : 0.05f);
+    std::vector<std::uint8_t> wRim;
     std::unordered_map<CellKey, std::vector<std::uint32_t>, CellKeyHash> weldGrid;
     std::vector<V3> wPos;
     std::vector<V3> wSkinPos;
@@ -657,28 +728,35 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
     const bool stapled = primary.staple.size() == nPrimary;
 
     for (std::size_t i = 0; i < nPrimary; ++i) {
-        const V3 p = primary.pos[i];
+        const auto pi=pairedPelt && i>=pelt.middle.size() ? i-pelt.middle.size() : i;
+        const V3 p = pairedPelt ? pelt.middle[pi] : primary.pos[i];
+        const bool rim=pairedPelt && pelt.rim[pi];
         const float aw = i < primary.anchorWeight.size() ? primary.anchorWeight[i] : 0.0f;
         if (!finite(p)) { info.err = "non-finite vertex in primary cloak"; return false; }
         const int cx = int(std::floor(p.x * invWeld));
         const int cy = int(std::floor(p.y * invWeld));
         const int cz = int(std::floor(p.z * invWeld));
-        std::uint32_t hit = 0xFFFFFFFFu;
+        std::uint32_t hit = pi!=i ? primToWeld[pi] : 0xFFFFFFFFu;
         for (int dx = -1; dx <= 1 && hit == 0xFFFFFFFFu; ++dx)
             for (int dy = -1; dy <= 1 && hit == 0xFFFFFFFFu; ++dy)
                 for (int dz = -1; dz <= 1 && hit == 0xFFFFFFFFu; ++dz) {
                     auto it = weldGrid.find({cx + dx, cy + dy, cz + dz});
                     if (it == weldGrid.end()) continue;
                     for (std::uint32_t idx : it->second) {
-                        if (len2(wPos[idx] - p) <= kWeldEps2) { hit = idx; break; }
+                        const float tol=rim && wRim[idx] ? kPeltSeam*kPeltSeam : kWeldEps2;
+                        if (len2(wPos[idx] - p) <= tol) { hit = idx; break; }
                     }
                 }
         if (hit == 0xFFFFFFFFu) {
             hit = std::uint32_t(wPos.size());
             wPos.push_back(p);
+            if (pairedPelt) wRim.push_back(std::uint8_t(rim));
             if (primHasSkin) {
-                wSkinPos.push_back(primary.skinPos[i]);
-                wSkin.push_back(primary.skin[i]);
+                const auto inner=pi+pelt.middle.size();
+                const bool tip=rim && pelt.rim[pi]==PeltSheet::Tip;
+                wSkinPos.push_back(pairedPelt && !tip ?
+                    (primary.skinPos[pi]+primary.skinPos[inner])*.5f : primary.skinPos[tip ? inner : i]);
+                wSkin.push_back(primary.skin[tip ? inner : i]);
             }
             wAnchor.push_back(aw);
             if (stapled) wStaple.push_back(primary.staple[i]);
@@ -691,10 +769,15 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         }
         primToWeld[i] = hit;
     }
+    if (pairedPelt) {
+        peltOffset.resize(nPrimary);
+        for (std::size_t i=0;i<nPrimary;++i) peltOffset[i]=primary.pos[i]-wPos[primToWeld[i]];
+    }
 
     std::vector<std::uint32_t> wTris;
-    wTris.reserve(primary.indices.size());
-    for (std::size_t t = 0; t + 2 < primary.indices.size(); t += 3) {
+    const auto indices=pairedPelt ? pelt.front : primary.indices.size();
+    wTris.reserve(indices);
+    for (std::size_t t = 0; t + 2 < indices; t += 3) {
         const std::uint32_t i0 = primary.indices[t];
         const std::uint32_t i1 = primary.indices[t + 1];
         const std::uint32_t i2 = primary.indices[t + 2];
@@ -761,7 +844,7 @@ bool ClothMesh::build(const std::vector<ShapeMeshInput>& inputs, ClothMeshInfo& 
         }
     }
 
-    const bool isDoubleSided = oppositePaired >= nCloth / 3;
+    const bool isDoubleSided = !wrappedPelt && oppositePaired >= nCloth / 3;
     std::vector<std::uint32_t> weldToProxy(wPos.size(), 0xFFFFFFFFu);
 
     if (isDoubleSided) {
@@ -1356,6 +1439,8 @@ void ClothMesh::reconstructShape(std::size_t shapeIdx,
         outTan[i] = unitOr(t, V3{1, 0, 0});
     }
 
+    if (!shapeIdx && peltOffset.size()==n)
+        for (std::size_t i=0;i<n;++i) outPos[i]+=peltOffset[i];
     if (shapeIdx!=0 || layerPairs.empty()) return;
     for (int iter=0;iter<2;++iter) {
         std::uint32_t last=~0u;

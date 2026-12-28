@@ -14,6 +14,7 @@ struct CloakGroup {
     int bipedSlot = -1;
     bool builtIn = false;
     bool hasSMP = false;
+    std::uint64_t sourceKey = 0;
     std::uint64_t key = 0;
     const RE::TESForm* item = nullptr;
 

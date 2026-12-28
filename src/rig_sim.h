@@ -50,6 +50,18 @@ inline bool gearInnerY(const GearLocal& g, const V3& p, float pad, float feath, 
     return w > 0.0f;
 }
 
+inline void mergeGearHold(float home, float y, float w, float& hold, float& target) {
+    if (!(w > 0.0f)) return;
+    if (hold > 0.0f) {
+        const float lift = std::max((target - home) * hold, (y - home) * w);
+        hold = std::max(hold, w);
+        target = home + lift / hold;
+    } else {
+        hold = w;
+        target = std::max(home, y);
+    }
+}
+
 struct CapLocal {
     V3 a, b;
     float r = 0.0f;
@@ -257,8 +269,6 @@ public:
 private:
     struct Link { std::uint32_t a, b; float rest; };
 
-    static constexpr int kHist = 8;
-
     bool init_ = false;
     bool dense_ = false;
     bool steadyShoulders_ = false;
@@ -306,13 +316,11 @@ private:
     float fastZ_ = 0.0f;
     float usedZ_ = 0.0f;
 
-    bool hasPrev_ = false, hasVel_ = false, hasBob_ = false, lagged_ = true;
+    bool hasPrev_ = false, hasBob_ = false;
     bool resync_ = false;
     M34 prevRef_{};
-    V3 histPos_[kHist]{}, histRot_[kHist]{};
-    float histDt_[kHist]{};
-    int histCount_ = 0;
-    V3 velSmooth_{}, angSmooth_{}, prevAngVel_{}, bobPrev_{}, bobVel_{};
+    FrameMotion motion_{};
+    V3 bobPrev_{}, bobVel_{};
 };
 
 }

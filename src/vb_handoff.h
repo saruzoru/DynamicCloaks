@@ -59,6 +59,8 @@ struct Packet {
 };
 void PublishTogether(const std::vector<Packet>& packets);
 void Close(Queue& q);
+
+std::uint32_t ReleaseClosedDirect();
 std::shared_ptr<Readback> RequestReadback(void* src, ReleaseFn release);
 
 using UploadFn = std::function<bool(void*, const std::uint8_t*, std::uint32_t size, std::uint32_t offset)>;
@@ -68,7 +70,7 @@ enum class ReadPoll { kPending, kDone, kFailed };
 struct ReadOps {
     std::function<void*(void* src, std::string& why)> begin;
 
-    std::function<ReadPoll(void* token, bool wait, std::vector<std::uint8_t>& out, std::string& why)> poll;
+    std::function<ReadPoll(void* token, bool finalTry, std::vector<std::uint8_t>& out, std::string& why)> poll;
     std::function<void(void* token)> end;
     std::uint32_t maxStartsPerFlush = 8;
     std::uint32_t maxPolls = 60;

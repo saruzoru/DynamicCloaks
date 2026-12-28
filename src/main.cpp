@@ -12,6 +12,7 @@
 #include "mv_game.h"
 #include "render_hook.h"
 #include "shell_game.h"
+#include "simulation_policy.h"
 #include "vb_bridge.h"
 #include "world.h"
 
@@ -19,7 +20,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "1.29.0";
+constexpr const char* kVersion = "1.30.0";
 
 using Clock = std::chrono::steady_clock;
 
@@ -51,6 +52,7 @@ struct ActorEntry {
     std::string name;
     const void* root3d = nullptr;
     const void* source[int(RE::BIPED_OBJECT::kEditorTotal)]{};
+    dc::AddedSurfaces extra[int(RE::BIPED_OBJECT::kEditorTotal)]{};
     float distToCam = 0.0f;
     float distToPlayer = 0.0f;
     std::uint32_t rank = 0;
@@ -91,6 +93,7 @@ struct ActorEntry {
         for (auto& c : cloaks)
             if (c) c->Detach();
         cloaks.clear();
+        for (auto& pending : extra) pending = {};
         if (shell) dcp::shell::RestoreClearances(*shell);
         shell.reset();
         resultReady = false;
@@ -147,6 +150,10 @@ std::uint64_t g_frame = 0;
 float g_simTime = 0.0f;
 std::uint64_t g_npcTurn = 0;
 float g_scanTimer = 99.0f;
+dc::ScanSchedule g_scans;
+dc::Wearers g_viewPause;
+std::mutex g_tickMutex;
+std::atomic<DWORD> g_gameThread{0};
 float g_logTimer = 0.0f;
 
 struct PlayerDiag {
@@ -171,7 +178,7 @@ bool g_retryAttachSoon = false;
 bool g_loggedFirstUpdate = false;
 std::string g_lastPlayerScanSig;
 std::atomic<std::int64_t> g_lastUpdateMs{0};
-std::int64_t g_lastFallbackMs = 0;
+std::atomic<std::int64_t> g_lastFallbackMs{0};
 
 enum Part { kPartUpload, kPartScan, kPartWorld, kPartAttach, kPartInputs, kPartSolve, kPartCount };
 constexpr const char* kPartNames[kPartCount] = {"uploads", "scan", "weather", "attach", "inputs", "solve"};
@@ -251,7 +258,7 @@ std::vector<dcp::menu::LiveCape> PlayerCapeStates(const ActorEntry* entry) {
                 if (c && c->groupKey == cape.groupKey) inst = c.get();
         using State = dcp::menu::CapeState;
         if (inst && inst->ready) {
-            live.state = inst->frozen ? State::Still : State::Moving;
+            live.state = inst->frozen ? State::Still : entry->paused ? State::Paused : State::Moving;
         } else if (const auto it = g_failed.find(cape.failKey); !inst && it != g_failed.end()) {
             live.state = State::Failed;
             live.reason = it->second.why;
@@ -424,8 +431,21 @@ bool NearView(RE::NiCamera* cam, const RE::NiPoint3& chest, float distToCam) {
 
 bool KeepLiveSources(ActorEntry& ae, RE::Actor* actor);
 
+bool OnlyAddedSurfaces(const dcp::bridge::CloakInstance& old, const dcp::detect::CloakGroup& group) {
+    if (old.sourceKey != group.sourceKey || old.groupKey == group.key) return false;
+    const void* shapes[dc::layers::kMaxShapes];
+    const auto n = dcp::bridge::ShapeObjects(old, shapes, dc::layers::kMaxShapes);
+    if (!n || n >= group.shapes.size() || n > dc::layers::kMaxShapes) return false;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (std::none_of(group.shapes.begin(), group.shapes.end(), [&](const auto& s) {
+                return static_cast<const RE::BSGeometry*>(s.get()) == shapes[i];
+            })) return false;
+    }
+    return true;
+}
+
 void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
-                     const std::vector<dcp::detect::CloakGroup>& found, bool& anyWaiting) {
+                     std::vector<dcp::detect::CloakGroup>& found, bool& anyWaiting) {
     auto* root = actor ? actor->Get3D(false) : nullptr;
 
     if (!ae.cloaks.empty()) {
@@ -443,9 +463,18 @@ void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
     if (current) {
         constexpr int body=int(RE::BIPED_OBJECT::kBody);
         ae.source[body]=current->objects[body].partClone.get();
-        for (const auto& g:found)
-            if (g.bipedSlot>=0 && g.bipedSlot<int(RE::BIPED_OBJECT::kEditorTotal))
-                ae.source[g.bipedSlot]=current->objects[g.bipedSlot].partClone.get();
+        for (auto& group : found) {
+            const auto slot = group.bipedSlot;
+            if (slot < 0 || slot >= int(RE::BIPED_OBJECT::kEditorTotal)) continue;
+            ae.source[slot] = current->objects[slot].partClone.get();
+            auto& change = ae.extra[slot];
+            const auto existing = std::find_if(ae.cloaks.begin(), ae.cloaks.end(),
+                [&](const auto& old) { return old && old->bipedSlot == slot; });
+            if (existing == ae.cloaks.end()) { change = {}; continue; }
+            const auto& old = **existing;
+            if (change.pending(old.groupKey, group.key, OnlyAddedSurfaces(old, group), NowMs()))
+                group.key = old.groupKey;
+        }
     }
 
     if (ae.isPlayer) {
@@ -535,21 +564,21 @@ void SyncActorCloaks(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg,
     }
 }
 
-void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
+void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg, dc::Wearers scan) {
     if (!player) return;
     const auto pPos = player->GetPosition();
     const auto camPos = CameraPos(player);
     const auto now = Clock::now();
 
     struct Cand {
-        RE::Actor* actor = nullptr;
+        RE::NiPointer<RE::Actor> actor;
         float dPlayer = 0.0f;
         float dCam = 0.0f;
         float order = 0.0f;
     };
     std::vector<Cand> npcs;
     std::vector<dcp::detect::CloakGroup> tmp;
-    if (cfg.npcs && cfg.maxNPCs > 0) {
+    if (scan.npcs && cfg.npcs && cfg.maxNPCs > 0) {
         if (auto* pl = RE::ProcessLists::GetSingleton()) {
             const float maxD = cfg.npcDistance;
             for (const auto& h : pl->highActorHandles) {
@@ -573,7 +602,7 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
                     sc.at = now;
                 }
                 if (!sc.hasCloak) continue;
-                npcs.push_back({a, dp, Dist(a->GetPosition(), camPos), dp - (held ? 150.0f : 0.0f) - (full ? 150.0f : 0.0f)});
+                npcs.push_back({ref, dp, Dist(a->GetPosition(), camPos), dp - (held ? 150.0f : 0.0f) - (full ? 150.0f : 0.0f)});
             }
         }
         std::sort(npcs.begin(), npcs.end(), [](const Cand& x, const Cand& y) { return x.order < y.order; });
@@ -598,9 +627,9 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
         SyncActorCloaks(*ptr, a, cfg, tmp, anyWaiting);
     };
 
-    if (cfg.player && player->Get3D(false)) {
+    if (scan.player && cfg.player && player->Get3D(false)) {
         touch(player, true, 0.0f, Dist(pPos, camPos), 0);
-    } else {
+    } else if (scan.player) {
         g_playerCapes.clear();
         if (cfg.player) {
             auto it = g_actors.find(player->GetFormID());
@@ -618,7 +647,7 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
         }
     }
     for (std::size_t i = 0; i < npcs.size(); ++i) {
-        touch(npcs[i].actor, false, npcs[i].dPlayer, npcs[i].dCam, std::uint32_t(i + 1));
+        touch(npcs[i].actor.get(), false, npcs[i].dPlayer, npcs[i].dCam, std::uint32_t(i + 1));
     }
 
     if (anyWaiting) {
@@ -626,6 +655,10 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
     }
 
     for (auto it = g_actors.begin(); it != g_actors.end();) {
+        if (!scan.includes(it->second->isPlayer)) {
+            ++it;
+            continue;
+        }
         if (it->second->lastSeenFrame != g_frame || (it->second->cloaks.empty() && !it->second->waitingReadback)) {
             it->second->DetachAll();
             it = g_actors.erase(it);
@@ -642,12 +675,12 @@ void SelectActiveActors(RE::PlayerCharacter* player, const dcp::Config& cfg) {
     }
 }
 
-void RetryWaitingActors(RE::PlayerCharacter* player, const dcp::Config& cfg, bool playerWorkerBusy) {
+void RetryWaitingActors(RE::PlayerCharacter* player, const dcp::Config& cfg, dc::Wearers busy, dc::Wearers scanned) {
     bool anyWaiting = false;
     std::vector<dcp::detect::CloakGroup> found;
     for (auto& [id, ae] : g_actors) {
         if (!ae || !ae->waitingReadback) continue;
-        if (ae->isPlayer && playerWorkerBusy) {
+        if (busy.includes(ae->isPlayer) || scanned.includes(ae->isPlayer)) {
             anyWaiting = true;
             continue;
         }
@@ -719,6 +752,20 @@ void PollAttaches(ActorEntry& ae, RE::Actor* actor, const dcp::Config& cfg) {
     }
 }
 
+void ReleaseReplaced(ActorEntry& ae) {
+    const auto gone = std::erase_if(ae.cloaks, [&](CloakPtr& c) {
+        if (!c || !c->replaced) return false;
+        spdlog::info("'{}' of {:08X}: {}, waiting for a new attachment", c->label, ae.id,
+                     c->loose ? "the armour under it is measured" : "its mesh was replaced");
+        c->Detach();
+        return true;
+    });
+    if (gone) {
+        ae.LostSource();
+        ae.waitingReadback=g_retryAttachSoon=true;
+    }
+}
+
 void UploadActor(ActorEntry& ae, const dcp::Config& cfg, float& totalStepMs) {
     dc::StepStats gear{};
     bool wantGearMove = false;
@@ -739,23 +786,19 @@ void UploadActor(ActorEntry& ae, const dcp::Config& cfg, float& totalStepMs) {
 
     if (ae.shell) dcp::shell::ApplyClearances(*ae.shell,gear.clearances,gear.clearanceCount,ae.jobDt,
                                               gear.clearanceCount && wantGearMove, maxGearOff);
-
-    const auto gone = std::erase_if(ae.cloaks, [&](CloakPtr& c) {
-        if (!c || !c->replaced) return false;
-        spdlog::info("'{}' of {:08X}: {}, taken over again", c->label, ae.id,
-                     c->loose ? "the armour under it is measured" : "its mesh was replaced");
-        c->Detach();
-        return true;
-    });
-    if (gone) {
-        ae.LostSource();
-        ae.waitingReadback=g_retryAttachSoon=true;
-    }
+    ReleaseReplaced(ae);
 }
 
 void TickImpl(RE::PlayerCharacter* player, float dt);
 
-void Tick(RE::PlayerCharacter* player, float dt) {
+void Tick(RE::PlayerCharacter* player, float dt, bool midRender = false) {
+    std::unique_lock lock(g_tickMutex, std::try_to_lock);
+    if (!lock || !std::isfinite(dt)) return;
+    if (midRender && NowMs() - g_lastUpdateMs.load(std::memory_order_relaxed) <= 250) return;
+    struct Phase {
+        explicit Phase(bool drawing) { dcp::bridge::SetMidRender(drawing); }
+        ~Phase() { dcp::bridge::SetMidRender(false); }
+    } phase(midRender);
     const auto t0 = Clock::now();
     TickImpl(player, dt);
     const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
@@ -810,6 +853,19 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     Lap lap;
     const bool npcWorkerBusy = WorkerBusy(kNpcWorker);
     const bool playerWorkerBusy = WorkerBusy(kPlayerWorker);
+    const dc::Wearers busy{playerWorkerBusy, npcWorkerBusy};
+    const auto* camera = RE::PlayerCamera::GetSingleton();
+    const auto pause = dc::pausedInView(camera && camera->IsInFirstPerson(), cfg.pausePlayerFirstPerson, cfg.pauseNPCFirstPerson);
+    if (pause != g_viewPause) {
+        if (pause.player != g_viewPause.player) {
+            g_playerPendingDt = 0.0f;
+            g_havePrevPlayerPos = false;
+            if (!pause.player) g_scans.pending.player = true;
+        }
+        if (!pause.npcs && g_viewPause.npcs) g_scans.pending.npcs = true;
+        g_viewPause = pause;
+        if (cfg.logVerbose) spdlog::info("first-person pause: player {}, NPCs {}", pause.player, pause.npcs);
+    }
     dt = std::clamp(dt, 1e-4f, 0.05f);
     {
         const auto pp = player->GetPosition();
@@ -822,19 +878,26 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
         g_havePrevPlayerPos = true;
         g_diag.actorMax = std::max(g_diag.actorMax, g_playerSpeed);
     }
-    if (playerWorkerBusy) g_playerPendingDt = std::min(g_playerPendingDt + dt, 0.05f);
+    if (playerWorkerBusy && !pause.player) g_playerPendingDt = std::min(g_playerPendingDt + dt, 0.05f);
     const float playerDt = std::clamp(dt + (playerWorkerBusy ? 0.0f : g_playerPendingDt), 1e-4f, 0.05f);
     if (!playerWorkerBusy) g_playerPendingDt = 0.0f;
 
     if (!npcWorkerBusy) ++g_npcTurn;
     for (auto& [id, ae] : g_actors) {
-        if (ae && !ae->isPlayer) ae->owed = std::min(ae->owed + dt, 0.05f);
-        if (ae && ae->measuring >= 0.0f) ae->measuring += dt;
+        if (!ae) continue;
+
+        if (!ae->isPlayer) ae->owed = pause.npcs ? 0.0f : std::min(ae->owed + dt, 0.05f);
+        if (pause.includes(ae->isPlayer) && busy.includes(ae->isPlayer)) {
+            ae->paused = true;
+            ae->rootTrackNode = nullptr;
+            dcp::world::TakeHitKick(id);
+        }
+        if (ae->measuring >= 0.0f) ae->measuring += dt;
     }
     g_simTime += dt;
 
     float totalStepMs = 0.0f;
-    std::uint32_t totalCloaks = 0, pausedActors = 0;
+    std::uint32_t totalCloaks = 0, pausedActors = 0, pausedByView = 0, posedCollars = 0;
     dcp::menu::LiveStats stats{};
     stats.renderStatus = dcp::render::StatusText();
 
@@ -881,9 +944,9 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     };
 
     for (auto& [id, ae] : g_actors) {
-        if (!ae || ae->cloaks.empty() || !ae->resultReady) continue;
-        if (ae->isPlayer ? playerWorkerBusy : npcWorkerBusy) continue;
+        if (!ae || busy.includes(ae->isPlayer) || !ae->resultReady) continue;
         ae->resultReady = false;
+        if (ae->cloaks.empty() || ae->paused || pause.includes(ae->isPlayer)) continue;
         RE::Actor* actor=ae->isPlayer ? static_cast<RE::Actor*>(player) : RE::TESForm::LookupByID<RE::Actor>(id);
         if (!KeepLiveSources(*ae,actor)) continue;
         if (ae->isPlayer) notePlayer(*ae);
@@ -892,16 +955,15 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     lap.to(kPartUpload);
 
     g_scanTimer += dt;
-    if (!npcWorkerBusy && (g_retryAttachSoon || g_scanTimer >= 0.45f)) {
-        if (g_scanTimer >= 0.45f) {
-            WaitWorkerIdle(kPlayerWorker);
-            g_retryAttachSoon = false;
-            g_scanTimer = 0.0f;
-            SelectActiveActors(player, cfg);
-        } else {
-            RetryWaitingActors(player, cfg, WorkerBusy(kPlayerWorker));
-        }
+    if (g_scanTimer >= 0.45f) {
+        g_scans.pending = {true, true};
+        g_scanTimer = 0.0f;
     }
+
+    const dc::Wearers defer{playerWorkerBusy || (pause.player && cfg.player), npcWorkerBusy};
+    const auto scanned = g_scans.take(defer);
+    if (scanned.any()) SelectActiveActors(player, cfg, scanned);
+    if (g_retryAttachSoon) RetryWaitingActors(player, cfg, defer, scanned);
     lap.to(kPartScan);
 
     dcp::world::UpdateGlobal(player, dt, cfg, g_globalEnv);
@@ -915,7 +977,7 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
     g_playerJob.clear();
     const auto camPos = CameraPos(player);
 
-    RE::NiCamera* const cam = cfg.pauseOffscreenNPCs && !REL::Module::IsVR() ? RE::Main::WorldRootCamera() : nullptr;
+    RE::NiCamera* const cam = (cfg.pauseOffscreenNPCs || pause.npcs) && !REL::Module::IsVR() ? RE::Main::WorldRootCamera() : nullptr;
 
     for (auto& [id, ae] : g_actors) {
         if (!ae || ae->cloaks.empty()) continue;
@@ -937,33 +999,42 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
         const auto ap = actor->GetPosition();
         ae->distToCam = Dist(ap, camPos);
 
-        if (!ae->isPlayer) {
-            bool pause = false;
-            if (cfg.pauseOffscreenNPCs) {
-                pause = cam && !NearView(cam, RE::NiPoint3{ap.x, ap.y, ap.z + 90.0f}, ae->distToCam);
-                if (!pause && cfg.sim.fadeEnd > cfg.sim.fadeStart && ae->distToCam >= cfg.sim.fadeEnd) {
-                    pause = std::all_of(ae->cloaks.begin(), ae->cloaks.end(),
-                                        [](const auto& c) { return !c->ready || (!c->sheetMode && !c->rigMode); });
-                }
+        const bool cameraPause = pause.includes(ae->isPlayer);
+        bool outOfView = false;
+        if (!ae->isPlayer && !cameraPause && cfg.pauseOffscreenNPCs) {
+            outOfView = cam && !NearView(cam, RE::NiPoint3{ap.x, ap.y, ap.z + 90.0f}, ae->distToCam);
+            if (!outOfView && cfg.sim.fadeEnd > cfg.sim.fadeStart && ae->distToCam >= cfg.sim.fadeEnd) {
+                outOfView = std::all_of(ae->cloaks.begin(), ae->cloaks.end(),
+                    [](const auto& c) { return !c->ready || (!c->sheetMode && !c->rigMode); });
             }
-            if (pause) {
-                ae->paused = true;
-                ae->owed = 0.0f;
-                ae->env.pendingWetSkip = std::min(ae->env.pendingWetSkip + dt, 86400.0f);
-                ++pausedActors;
-                dcp::world::TakeHitKick(id);
-                for (auto& c : ae->cloaks)
-                    if (c->ready) {
-                        dcp::bridge::CheckRigidBones(*c);
-                        c->ClearCrossings();
-                    }
-                lap.to(kPartInputs);
-                continue;
+        }
+        if (cameraPause || outOfView) {
+            ae->paused = true;
+            ae->owed = 0.0f;
+            ae->rootTrackNode = nullptr;
+            ae->env.pendingWetSkip = std::min(ae->env.pendingWetSkip + dt, 86400.0f);
+            if (outOfView) ++pausedActors;
+            if (cameraPause) ++pausedByView;
+            if (ae->shell) dcp::shell::RestoreClearances(*ae->shell);
+            if (ae->isPlayer) stats.playerWetness = ae->env.wetness;
+            dcp::world::TakeHitKick(id);
+            for (auto& c : ae->cloaks) {
+                if (!c->ready) continue;
+                dcp::bridge::CheckRigidBones(*c);
+                if (c->replaced) continue;
+                c->ClearCrossings();
+                if (cameraPause && !ae->isPlayer && c->linkedFur &&
+                    NearView(cam, RE::NiPoint3{ap.x, ap.y, ap.z + 90.0f}, ae->distToCam) &&
+                    dcp::bridge::PosePausedFur(*c)) ++posedCollars;
             }
-            if (ae->paused) {
-                ae->paused = false;
-                for (auto& c : ae->cloaks) dcp::bridge::ResyncCloak(*c);
-            }
+            ReleaseReplaced(*ae);
+            lap.to(kPartInputs);
+            continue;
+        }
+        if (ae->paused) {
+            ae->paused = false;
+            ae->owed = dt;
+            for (auto& c : ae->cloaks) dcp::bridge::ResyncCloak(*c);
         }
 
         const bool halfRate = !ae->isPlayer && int(ae->rank) > cfg.npcFullRate;
@@ -1140,6 +1211,7 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
         for (const auto& c : ae->cloaks) stats.moving += c && c->ready && !c->frozen && !ae->paused;
     }
     stats.playerCapes = PlayerCapeStates(playerEntry);
+    stats.playerPausedInView = pause.player && cfg.player;
     stats.stepMs = totalStepMs;
     stats.mainMs = g_lastMainMs;
     stats.paused = pausedActors;
@@ -1158,27 +1230,30 @@ void TickImpl(RE::PlayerCharacter* player, float dt) {
             spdlog::info("status: {} actor(s), {} cloak(s), {:.2f} ms/frame | wind {:.0f} u/s, rain {:.2f} (sky {:.0f}%), player wet {:.0f}%, shell {}, gear {}",
                          stats.actors, stats.cloaks, stats.stepMs, stats.windSpeed, g_globalEnv.rainIntensity,
                          stats.skyExposure * 100.0f, stats.playerWetness * 100.0f, stats.shellState, stats.playerOuterGear);
-            spdlog::info("player cloak: most vertices touching shell {} / gear {} / belt weapon {} ({} box(es)) / limbs {} / ground {} | stretch {:.2f} | slowest step {:.2f} ms",
-                         g_diag.shell, g_diag.gear, g_diag.hip, g_diag.hipBoxes, g_diag.limb, g_diag.ground, g_diag.stretch, g_diag.stepMs);
-            if (cfg.sim.faceContacts) spdlog::info("player contact peaks: {} faces, {} points settled, collar {} / skirt {} / armour {} / belt {} cloak triangles, {} capped pairs, {} frames at budget",
-                g_diag.faces,g_diag.settled,g_diag.collarHits,g_diag.skirtHits,g_diag.armourHits,g_diag.beltHits,g_diag.caps,g_diag.budgetHits);
-            if (g_diag.fastFrames > 0) {
-                const float nf = float(g_diag.fastFrames);
-                spdlog::info("player cloak motion: moving faster than {:.0f} u/s for {} frames: actor {:.0f} u/s, the cloak's "
-                             "solver sees {:.0f}, air through the cloak {:.0f} u/s, hem out {:.1f} units (most {:.1f}, actor "
-                             "fastest {:.0f})",
-                             kFast, g_diag.fastFrames, g_diag.actorSum / nf, g_diag.bodySum / nf, g_diag.airSum / nf,
-                             g_diag.hemSum / nf, g_diag.hemMax, g_diag.actorMax);
-            }
-            if (g_diag.airFrames > 0)
-                spdlog::info("player in the air for {} frames: the cape let go of hanging down up to {:.0f}%", g_diag.airFrames,
-                             g_diag.riseMax * 100.0f);
-            if (g_diag.bandHeld > 0)
-                spdlog::info("player collar held near its place: up to {} vertices a frame, the furthest carried {:.1f} units "
-                             "(limit {:.0f})", g_diag.bandHeld, g_diag.bandFar, 13.0f);
-            if (g_diag.gear > 0) {
-                spdlog::info("player cloak: part held by back gear, largest jolt in a frame {:.2f} units (its hold moved {:.2f} / armour push {:.2f} / limb push {:.2f})",
-                             g_diag.heldShake, g_diag.shakeGear, g_diag.shakeArmour, g_diag.shakeLimb);
+            if (pause.any()) spdlog::info("first-person pause: {} wearer(s) paused, {} cloak(s) moving, {} fur collar(s) posed", pausedByView, stats.moving, posedCollars);
+            if (!pause.player) {
+                spdlog::info("player cloak: most vertices touching shell {} / gear {} / belt weapon {} ({} box(es)) / limbs {} / ground {} | stretch {:.2f} | slowest step {:.2f} ms",
+                             g_diag.shell, g_diag.gear, g_diag.hip, g_diag.hipBoxes, g_diag.limb, g_diag.ground, g_diag.stretch, g_diag.stepMs);
+                if (cfg.sim.faceContacts) spdlog::info("player contact peaks: {} faces, {} points settled, collar {} / skirt {} / armour {} / belt {} cloak triangles, {} capped pairs, {} frames at budget",
+                    g_diag.faces,g_diag.settled,g_diag.collarHits,g_diag.skirtHits,g_diag.armourHits,g_diag.beltHits,g_diag.caps,g_diag.budgetHits);
+                if (g_diag.fastFrames > 0) {
+                    const float nf = float(g_diag.fastFrames);
+                    spdlog::info("player cloak motion: moving faster than {:.0f} u/s for {} frames: actor {:.0f} u/s, the cloak's "
+                                 "solver sees {:.0f}, air through the cloak {:.0f} u/s, hem out {:.1f} units (most {:.1f}, actor "
+                                 "fastest {:.0f})",
+                                 kFast, g_diag.fastFrames, g_diag.actorSum / nf, g_diag.bodySum / nf, g_diag.airSum / nf,
+                                 g_diag.hemSum / nf, g_diag.hemMax, g_diag.actorMax);
+                }
+                if (g_diag.airFrames > 0)
+                    spdlog::info("player in the air for {} frames: the cape let go of hanging down up to {:.0f}%", g_diag.airFrames,
+                                 g_diag.riseMax * 100.0f);
+                if (g_diag.bandHeld > 0)
+                    spdlog::info("player collar held near its place: up to {} vertices a frame, the furthest carried {:.1f} units "
+                                 "(limit {:.0f})", g_diag.bandHeld, g_diag.bandFar, 13.0f);
+                if (g_diag.gear > 0) {
+                    spdlog::info("player cloak: part held by back gear, largest jolt in a frame {:.2f} units (its hold moved {:.2f} / armour push {:.2f} / limb push {:.2f})",
+                                 g_diag.heldShake, g_diag.shakeGear, g_diag.shakeArmour, g_diag.shakeLimb);
+                }
             }
             spdlog::info("cost on the game's main thread: {:.2f} ms/frame average, {:.2f} worst (solver threads: {:.2f} ms/frame)",
                          g_lastMainMs, g_cost.worst, stats.stepMs);
@@ -1205,24 +1280,25 @@ void HookedPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         spdlog::info("hook: first PlayerCharacter::Update on tid={} (render tid={})",
                      ::GetCurrentThreadId(), dcp::render::RenderThreadId());
     }
+    g_gameThread.store(::GetCurrentThreadId(), std::memory_order_relaxed);
     g_lastUpdateMs.store(NowMs(), std::memory_order_relaxed);
     dcp::mvg::NoteGameThread();
     Tick(player, dt);
 }
 
 void RenderFallbackTick() {
+    if (::GetCurrentThreadId() != g_gameThread.load(std::memory_order_relaxed)) return;
+
     const std::int64_t now = NowMs();
     const std::int64_t last = g_lastUpdateMs.load(std::memory_order_relaxed);
     if (last <= 0 || now - last <= 250) return;
-    const std::int64_t since = now - g_lastFallbackMs;
+    const std::int64_t since = now - g_lastFallbackMs.load(std::memory_order_relaxed);
     if (since < 16) return;
     auto* ui = RE::UI::GetSingleton();
     if (!ui || !ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) return;
     if (auto* p = RE::PlayerCharacter::GetSingleton()) {
-        g_lastFallbackMs = now;
-        dcp::bridge::SetMidRender(true);
-        Tick(p, std::min(float(since) * 0.001f, 0.05f));
-        dcp::bridge::SetMidRender(false);
+        g_lastFallbackMs.store(now, std::memory_order_relaxed);
+        Tick(p, std::min(float(since) * 0.001f, 0.05f), true);
     }
 }
 
@@ -1251,13 +1327,20 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
         dcp::world::ResetCaches();
         break;
     case SKSE::MessagingInterface::kPreLoadGame:
-    case SKSE::MessagingInterface::kNewGame:
+    case SKSE::MessagingInterface::kNewGame: {
+        std::lock_guard lock(g_tickMutex);
+        g_scans = {};
+        g_viewPause = {};
+        g_playerPendingDt = 0.0f;
+        g_retryAttachSoon = false;
+        g_copyTimer = 99.0f;
         dcp::menu::ConfigureEquipment(msg->type==SKSE::MessagingInterface::kPreLoadGame);
         g_havePrevPlayerPos = false;
         DetachAllActors();
         ForgetScans();
         g_scanTimer = 99.0f;
         break;
+    }
     default:
         break;
     }
@@ -1266,7 +1349,7 @@ void OnSKSEMessage(SKSE::MessagingInterface::Message* msg) {
 }
 
 SKSEPluginInfo(
-    .Version = {1, 29, 0, 0},
+    .Version = {1, 30, 0, 0},
     .Name = "DynamicCloaks",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

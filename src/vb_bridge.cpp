@@ -4,6 +4,7 @@
 #include "vb_bridge.h"
 #include "preview_game.h"
 #include "armour_draw.h"
+#include "cut_binding.h"
 #include "cape_cut.h"
 #include "cape_draw.h"
 #include "fur_shell.h"
@@ -267,11 +268,12 @@ bool BoneNameHas(const RE::NiAVObject* bone, const char* word) {
     return bone && Lower(bone->name.c_str()).find(word) != std::string::npos;
 }
 
-RE::NiNode* SkeletonParent(RE::NiAVObject* bone, RE::NiTransform& local) {
+RE::NiNode* SkeletonParent(RE::NiAVObject* bone, RE::NiTransform& local, const ShapeScan* scan) {
     if (!bone) return nullptr;
     local = bone->local;
     auto* up = bone->parent;
     for (int hop = 0; up && hop < 6; ++hop, up = up->parent) {
+        if (scan && (!scan->live.contains(up) || !up->AsNode())) return nullptr;
         if (IsSkeletonBoneName(up->name.c_str())) return up;
         local = up->local * local;
     }
@@ -283,7 +285,7 @@ struct TorsoBone {
     RE::NiTransform skinToSpine2;
     bool own = false;
 };
-bool FindTorsoBone(RE::NiSkinInstance* skin, RE::NiSkinData* sdata, TorsoBone& out) {
+bool FindTorsoBone(RE::NiSkinInstance* skin, RE::NiSkinData* sdata, TorsoBone& out, const ShapeScan* scan = nullptr) {
     if (!skin || !sdata || !skin->bones) return false;
     const std::uint32_t nb = sdata->GetBoneCount();
     for (std::uint32_t b = 0; b < nb; ++b) {
@@ -296,7 +298,7 @@ bool FindTorsoBone(RE::NiSkinInstance* skin, RE::NiSkinData* sdata, TorsoBone& o
         auto* bn = skin->bones[b];
         if (!bn || IsSkeletonBoneName(bn->name.c_str()) || !BoneNameHas(bn, "anchor")) continue;
         RE::NiTransform local;
-        auto* up = SkeletonParent(bn, local);
+        auto* up = SkeletonParent(bn, local, scan);
         if (!up || up->name != "NPC Spine2 [Spn2]") continue;
         const dc::M34 at = ToM34(local);
         dc::M34 inv{};
@@ -317,6 +319,21 @@ struct FakePartition;
 std::unordered_map<const RE::NiSkinPartition*, FakePartition*>& FakeRegistry() {
     static auto* m = new std::unordered_map<const RE::NiSkinPartition*, FakePartition*>();
     return *m;
+}
+
+auto& PrivateDraws() {
+    static auto* s = new std::unordered_set<const RE::BSGraphics::TriShape*>();
+    return *s;
+}
+
+bool HasPrivateDraw(const RE::BSGeometry::GEOMETRY_RUNTIME_DATA& geo, const RE::NiSkinPartition& part) {
+    const auto& draws = PrivateDraws();
+    if (draws.empty()) return false;
+    if (geo.rendererData && draws.contains(geo.rendererData)) return true;
+    for (std::uint32_t p = 0; p < part.numPartitions; ++p) {
+        if (draws.contains(part.partitions[p].buffData)) return true;
+    }
+    return false;
 }
 
 struct FakePartition {
@@ -367,6 +384,16 @@ struct FakePartition {
     }
 
     RE::NiPointer<RE::NiSkinPartition> orig;
+    ShapeBridge* owner = nullptr;
+
+    std::vector<RE::NiPointer<RE::NiNode>> retiredNodes;
+    std::uint64_t nextCheck = 0;
+
+    void Register(ShapeBridge* bridge) {
+        owner = bridge;
+        FakeRegistry()[AsPartition()] = this;
+        for (auto& b : bufs) if (b) PrivateDraws().insert(&b->ts);
+    }
 
     bool Referenced() const {
         if (!finished) return false;
@@ -404,6 +431,7 @@ struct FakePartition {
         FakeRegistry().erase(AsPartition());
         for (auto& b : bufs) {
             if (!b) continue;
+            PrivateDraws().erase(&b->ts);
             if (b->capeQueue) dc::vbq::Close(*b->capeQueue);
             if (b->queue) {
                 dc::vbq::Close(*b->queue);
@@ -425,13 +453,13 @@ std::vector<std::unique_ptr<FakePartition>>& Orphans() {
 
 void RetireFake(std::unique_ptr<FakePartition>& fake, const RE::NiPointer<RE::NiSkinPartition>& orig) {
     if (!fake) return;
+    if (!fake->owner) { fake.reset(); return; }
+    fake->owner = nullptr;
     if (!fake->orig) fake->orig = orig;
-    if (fake->Referenced()) {
-        Orphans().push_back(std::move(fake));
-        spdlog::info("cloak detach: its replaced skin partition is still in use elsewhere, kept alive ({} kept)",
-                     Orphans().size());
-    }
-    fake.reset();
+
+    fake->nextCheck = g_lastFrame + 4;
+    if (fake->Referenced()) spdlog::info("cloak detach: keeping a shared skin partition and its bones");
+    Orphans().push_back(std::move(fake));
 }
 
 }
@@ -471,9 +499,14 @@ void PumpFilmClears() {
 
 struct ShapeBridge {
     RE::NiPointer<RE::BSTriShape> shape;
+    RE::NiPointer<RE::NiSkinInstance> sourceSkin;
+    RE::NiPointer<RE::NiSkinData> sourceData;
+    RE::NiAVObject* sourceRoot = nullptr;
+    RE::NiAVObject** sourceBones = nullptr;
+    const RE::NiTransform** sourceWorlds = nullptr;
     RE::NiPointer<RE::NiSkinPartition> origPartition;
     RE::BSGraphics::TriShape* origRendererData = nullptr;
-    bool swappedRendererData = false;
+    RE::BSGraphics::TriShape* privateDraw = nullptr;
     std::unique_ptr<FakePartition> fakePart;
     bool swapped = false;
 
@@ -497,6 +530,7 @@ struct ShapeBridge {
     std::vector<dc::BoneSkin4> mvSkin;
     bool wrapsChest=false;
     std::vector<dc::FurLink> furLinks;
+    std::unique_ptr<dc::PausedFur> pausedFur;
     std::vector<std::uint8_t> mirrored;
     float basisSign(size_t i) const { return i<mirrored.size() && mirrored[i] ? -1.f : 1.f; }
     std::vector<fits::U> furBridges;
@@ -519,11 +553,104 @@ struct ShapeBridge {
 
     bool rigidActive = false;
     std::vector<RE::NiPointer<RE::NiAVObject>> origBones;
-    std::vector<RE::NiPointer<RE::NiAVObject>> activeBones;
+    std::vector<RE::NiAVObject*> activeBones;
     std::vector<RE::NiPointer<RE::NiNode>> rigidNodes;
+    std::vector<RE::NiPointer<RE::NiNode>> rigidParents;
 
     std::vector<int> rigSimIdx;
     std::vector<RE::NiTransform> rigRestLocal;
+
+    using RigMap = std::unordered_map<RE::NiSkinInstance*, ShapeBridge*>;
+    static inline RigMap* rigs = nullptr;
+
+    static ShapeBridge* RigOwner(RE::NiSkinInstance* skin) {
+        if (!rigs) return nullptr;
+        const auto it = rigs->find(skin);
+        return it != rigs->end() ? it->second : nullptr;
+    }
+
+    void RegisterRig() {
+        if (!rigs) rigs = new RigMap();
+        origPartition = sourceSkin->skinPartition;
+        origRendererData = shape->GetGeometryRuntimeData().rendererData;
+        rigs->emplace(sourceSkin.get(), this);
+    }
+
+    bool CaptureBones(const ShapeScan& scan) {
+        sourceRoot = scan.root;
+        sourceSkin = shape->GetGeometryRuntimeData().skinInstance;
+        if (!sourceSkin || !sourceSkin->skinData || !sourceSkin->bones) return false;
+        sourceData = sourceSkin->skinData;
+        sourceBones = sourceSkin->bones;
+        sourceWorlds = sourceSkin->boneWorldTransforms;
+        const auto count = sourceData->GetBoneCount();
+        if (!count || count > 1024) return false;
+        origBones.reserve(count);
+        activeBones.reserve(count);
+        for (std::uint32_t b = 0; b < count; ++b) {
+            auto* bone = sourceBones[b];
+            if (bone && !scan.live.contains(bone)) return false;
+            origBones.emplace_back(bone);
+            activeBones.push_back(bone);
+        }
+        return true;
+    }
+
+    bool SameTables() const {
+        return shape && sourceSkin && shape->GetGeometryRuntimeData().skinInstance == sourceSkin &&
+               sourceData && sourceSkin->skinData == sourceData &&
+               sourceSkin->bones == sourceBones && sourceSkin->boneWorldTransforms == sourceWorlds &&
+               sourceData->GetBoneCount() == origBones.size();
+    }
+
+    bool SameBones() const {
+        if (!SameTables()) return false;
+        for (std::size_t b = 0; b < origBones.size(); ++b) {
+            auto* mine = activeBones[b];
+            auto* original = origBones[b].get();
+            if (sourceBones[b] != mine && sourceBones[b] != original) return false;
+            if (mine && original && mine != original && sourceWorlds && sourceWorlds[b] &&
+                sourceWorlds[b] != &mine->world && sourceWorlds[b] != &original->world) return false;
+        }
+        return true;
+    }
+
+    template<class T>
+    static void RestoreSlots(T* table, std::size_t count, T mine, T original) {
+        if (!table || count > 1024) return;
+        for (std::size_t i = 0; i < count; ++i) {
+            T value{};
+            if (!SafeCopy(&value, table + i, sizeof(value))) return;
+            if (value == mine) SafeCopy(table + i, &original, sizeof(original));
+        }
+    }
+
+    bool OwnsDraw() const {
+        if (!shape || !sourceSkin) return false;
+        const auto& geo = shape->GetGeometryRuntimeData();
+        if (geo.skinInstance != sourceSkin) return false;
+        if (!fakePart) return rigidActive && RigOwner(sourceSkin.get()) == this &&
+                              sourceSkin->skinPartition == origPartition && geo.rendererData == origRendererData;
+        return swapped && sourceSkin->skinPartition.get() == fakePart->AsPartition() &&
+               geo.rendererData == (privateDraw ? privateDraw : origRendererData);
+    }
+
+    void InstallDraw() {
+        auto& geo = shape->GetGeometryRuntimeData();
+        sourceSkin = geo.skinInstance;
+        origRendererData = geo.rendererData;
+        fakePart->orig = origPartition;
+        fakePart->Register(this);
+        sourceSkin->skinPartition.reset(fakePart->AsPartition());
+        swapped = true;
+        if (origRendererData) for (auto& b : fakePart->bufs) {
+            if (b && b->origRD == origRendererData) {
+                privateDraw = &b->ts;
+                geo.rendererData = privateDraw;
+                break;
+            }
+        }
+    }
 
     bool matCloned = false;
     RE::BSLightingShaderMaterialBase* mat = nullptr;
@@ -581,31 +708,39 @@ struct ShapeBridge {
             dcp::mvg::Unregister(mvKey);
             mvKey = nullptr;
         }
+
+        if (swapped && sourceSkin && origPartition && fakePart && sourceSkin->skinPartition.get() == fakePart->AsPartition())
+            sourceSkin->skinPartition = origPartition;
+        if (!fakePart && rigidActive && RigOwner(sourceSkin.get()) == this) rigs->erase(sourceSkin.get());
+        swapped = false;
+        if (rigidActive && sourceSkin && sourceData) {
+            const bool unchanged = SameBones();
+            const auto* data = sourceSkin->skinData.get();
+            const auto count = [&](bool captured) -> std::size_t {
+                if (!data) return captured ? origBones.size() : 0;
+                const std::size_t n = data->GetBoneCount();
+                return captured ? std::min(n, origBones.size()) : n;
+            };
+            const auto nb = count(sourceSkin->bones == sourceBones);
+            const auto nw = count(sourceSkin->boneWorldTransforms == sourceWorlds);
+            for (std::size_t b = 0; b < origBones.size(); ++b) {
+                auto* original = origBones[b].get();
+                auto* mine = activeBones[b];
+                if (!original || !mine || original == mine) continue;
+                if (unchanged) {
+                    if (sourceBones[b] == mine) sourceBones[b] = original;
+                    if (sourceWorlds && sourceWorlds[b] == &mine->world) sourceWorlds[b] = &original->world;
+                } else {
+                    RestoreSlots(sourceSkin->bones, nb, mine, original);
+                    RestoreSlots<const RE::NiTransform*>(sourceSkin->boneWorldTransforms, nw, &mine->world, &original->world);
+                }
+            }
+        }
+        rigidActive = false;
         if (shape) {
-            if (swappedRendererData) {
-                if (fakePart) for (auto& b : fakePart->bufs)
-                    if (shape->GetGeometryRuntimeData().rendererData == &b->ts)
-                        shape->GetGeometryRuntimeData().rendererData = origRendererData;
-                swappedRendererData = false;
-            }
-            if (auto* skin = shape->GetGeometryRuntimeData().skinInstance.get()) {
-                if (swapped && origPartition && fakePart && skin->skinPartition.get()==fakePart->AsPartition()) {
-                    skin->skinPartition = origPartition;
-                    swapped = false;
-                }
-                if (rigidActive && skin->bones && skin->boneWorldTransforms && skin->skinData) {
-                    const std::uint32_t nb = skin->skinData->GetBoneCount();
-                    if (origBones.size() == nb) {
-                        for (std::uint32_t b = 0; b < nb; ++b) {
-                            if (auto* o = origBones[b].get()) {
-                                skin->bones[b] = o;
-                                skin->boneWorldTransforms[b] = &o->world;
-                            }
-                        }
-                    }
-                    rigidActive = false;
-                }
-            }
+            auto& geo = shape->GetGeometryRuntimeData();
+            if (privateDraw && geo.rendererData == privateDraw) geo.rendererData = origRendererData;
+            privateDraw = nullptr;
             if (film) ReleaseFilm(shape->GetGeometryRuntimeData().shaderProperty.get(), film);
             if (matCloned && mat) {
                 auto* lp = netimmerse_cast<RE::BSLightingShaderProperty*>(shape->GetGeometryRuntimeData().shaderProperty.get());
@@ -619,21 +754,78 @@ struct ShapeBridge {
             mat = nullptr;
         }
         film.reset();
-        for (auto& rn : rigidNodes) {
-            if (rn && rn->parent) rn->parent->DetachChild(rn.get());
-            if (rn) g_graveyard.push_back({g_lastFrame, std::move(rn)});
+        for (std::size_t i = 0; i < rigidNodes.size(); ++i) {
+            auto& rn = rigidNodes[i];
+            auto* parent = rigidParents[i].get();
+            if (rn && parent && rn->parent == parent) parent->DetachChild(rn.get());
+            if (rn && !fakePart) g_graveyard.push_back({g_lastFrame, std::move(rn)});
         }
+        if (fakePart) fakePart->retiredNodes = std::move(rigidNodes);
         rigidNodes.clear();
+        rigidParents.clear();
         rigSimIdx.clear();
         rigRestLocal.clear();
-        origBones.clear();
         activeBones.clear();
+        origBones.clear();
+        sourceSkin.reset();
+        sourceData.reset();
         RetireFake(fakePart, origPartition);
         origPartition.reset();
     }
 
     ~ShapeBridge() { Restore(); }
 };
+
+namespace {
+void GatherLive(ShapeScan& scan, RE::NiAVObject* obj, unsigned depth) {
+    if (!obj || depth > 96 || scan.live.size() >= 32768 || !scan.live.insert(obj).second) return;
+    if (auto* node = obj->AsNode()) {
+        for (const auto& child : node->GetChildren()) GatherLive(scan, child.get(), depth + 1);
+    }
+}
+}
+
+bool CanScanShape(RE::BSTriShape* tri, RE::NiAVObject* actorRoot, ShapeScan* scan) {
+    if (!tri || !actorRoot) return false;
+    const auto& geo = tri->GetGeometryRuntimeData();
+    auto* skin = geo.skinInstance.get();
+    auto* part = skin ? skin->skinPartition.get() : nullptr;
+    auto* data = skin ? skin->skinData.get() : nullptr;
+    if (!part || !part->numPartitions || part->numPartitions > 256 || !part->partitions.data() ||
+        !data || !data->GetBoneCount() || data->GetBoneCount() > 1024 || !data->GetBoneDataAddress(0) || !skin->bones)
+        return false;
+    const auto it = FakeRegistry().find(part);
+    if (it != FakeRegistry().end()) {
+        auto* owner = it->second->owner;
+        if (!owner || owner->shape.get() != tri || !owner->OwnsDraw()) return false;
+
+        if (owner->sourceData) return owner->sourceRoot == actorRoot && owner->SameBones();
+    } else if (auto* owner = ShapeBridge::RigOwner(skin)) {
+        return owner->shape.get() == tri && owner->sourceRoot == actorRoot && owner->OwnsDraw() && owner->SameBones();
+    } else if (HasPrivateDraw(geo, *part)) {
+        return false;
+    }
+    ShapeScan local;
+    if (!scan) scan = &local;
+    if (scan->root != actorRoot) {
+        scan->root = actorRoot;
+        scan->live.clear();
+        scan->live.reserve(512);
+        GatherLive(*scan, actorRoot, 0);
+    }
+    if (!scan->live.contains(tri)) return false;
+    bool bound = false;
+    for (std::uint32_t b = 0; b < data->GetBoneCount(); ++b) {
+        auto* bone = skin->bones[b];
+        if (!bone) continue;
+
+        if (!scan->live.contains(bone) || !bone->AsNode()) return false;
+        const char* name = bone->name.c_str();
+        if (name && (!std::strncmp(name, "DC rigid ", 9) || !std::strncmp(name, "DC rig ", 7))) return false;
+        bound = true;
+    }
+    return bound;
+}
 
 CloakInstance::~CloakInstance() { Detach(); }
 
@@ -675,6 +867,7 @@ void CloakInstance::Detach() {
         if (sb) sb->Restore();
     }
     shapes.clear();
+    attachRoot.reset();
     ready = false;
 }
 
@@ -829,7 +1022,7 @@ void MaskBody(CloakInstance& inst, RE::NiAVObject* obj, unsigned depth) {
     auto* skin=geo.skinInstance.get();
     auto* part=skin ? skin->skinPartition.get() : nullptr;
     if(!part || !part->numPartitions || part->numPartitions>256 || !part->partitions.data() ||
-       FakeRegistry().contains(part)) return;
+       FakeRegistry().contains(part) || HasPrivateDraw(geo,*part)) return;
     const unsigned nv=part->vertexCount ? part->vertexCount : shape->GetTrishapeRuntimeData().vertexCount;
     auto* dev=GetD3DDevice();
     if(!dev || !nv || nv>65535) return;
@@ -895,17 +1088,8 @@ void MaskBody(CloakInstance& inst, RE::NiAVObject* obj, unsigned depth) {
             fp.bufs.push_back(std::move(ob));
         }
         if((mask && top!=mask->top) || fp.bufs.empty()) continue;
-        fp.orig=sb->origPartition;
         fp.Finish(part);
-        FakeRegistry()[fp.AsPartition()]=&fp;
-        skin->skinPartition=RE::NiPointer<RE::NiSkinPartition>(fp.AsPartition());
-        sb->swapped=true;
-        for(auto& buf:fp.bufs) if(geo.rendererData==buf->origRD) {
-            sb->origRendererData=buf->origRD;
-            geo.rendererData=&buf->ts;
-            sb->swappedRendererData=true;
-            break;
-        }
+        sb->InstallDraw();
         if(live) {
             inst.rejectedMasks.erase(key);
             spdlog::info("Animated armour mask on '{}' for {:08X}",shape->name.c_str(),inst.actorId);
@@ -927,6 +1111,7 @@ void SyncMasks(CloakInstance& inst,const Config& cfg) {
         if (!live && inst.painted && !inst.faceMasks.empty()) MaskBody(inst,inst.maskBody.get(),0);
     }
     if (!live) return;
+    std::erase_if(inst.maskedShapes, [](const auto& s) { return !s->OwnsDraw(); });
     for (const auto& hit:inst.contact.crossings) {
         if (!inst.rejectedMasks.contains(hit.first) && (!inst.cut || inst.cutLeft.contains(hit.first)) && std::none_of(inst.maskedShapes.begin(),inst.maskedShapes.end(),[&](const auto& s){
             return reinterpret_cast<std::uintptr_t>(s->shape.get())==hit.first;
@@ -949,7 +1134,12 @@ struct ArmourCut {
     std::vector<std::uint32_t> capeTris;
     dc::cut::Hide hide = dc::cut::Hide::All;
 
-    struct Target { RE::NiPointer<RE::BSTriShape> shape; RE::NiPointer<RE::NiSkinPartition> part; };
+    struct Target {
+        RE::NiPointer<RE::BSTriShape> shape;
+        RE::NiPointer<RE::NiSkinPartition> part;
+        RE::NiPointer<RE::NiSkinInstance> skin;
+        dc::cut::CutBinding binding;
+    };
     std::vector<Target> targets;
     std::vector<std::pair<std::size_t, std::uint32_t>> place;
     std::vector<RE::BSTriShape*> worn;
@@ -1005,7 +1195,7 @@ struct ArmourCut {
         if (held) return;
         held = true;
         std::vector<dc::vbq::Packet> out;
-        for (auto& layer:cloth) if (!layer.layout->split()) for (size_t i=0;i<layer.ib.size();++i) {
+        for (auto& layer:cloth) if (layer.layout && !layer.layout->split()) for (size_t i=0;i<layer.ib.size();++i) {
             const auto& ids=layer.layout->draw[i];
             out.push_back({layer.ib[i].get(),reinterpret_cast<const std::uint8_t*>(ids.data()),ids.size()*sizeof(ids[0])});
         }
@@ -1062,7 +1252,7 @@ void RunCut(ArmourCut& c) {
         const bool ok = c.draw.build();
         if (ok && !c.cloth.empty()) {
             if (c.dynamicCut) c.cape.build(c.frame.cape,c.capeTris,std::move(c.collarZ),c.collarStart);
-            for (auto& layer:c.cloth) layer.draw=*layer.layout;
+            for (auto& layer:c.cloth) if (layer.layout) layer.draw=*layer.layout;
         }
         if (ok) for (const auto& p : c.draw.pieces) {
             c.source.push_back(p.source);
@@ -1077,6 +1267,7 @@ void RunCut(ArmourCut& c) {
         static const std::vector<fits::U> empty;
         const auto pack=[&](bool use) {
             for (auto& layer:c.cloth) {
+                if (!layer.layout) continue;
                 auto& d=layer.draw;
                 if (!d.frame(use ? &c.cape : nullptr,c.neck,c.layered ? layer.bridges : empty) || !d.pack(layer.bytes)) return false;
                 layer.bytes.resize(std::size_t(d.vertexCapacity)*d.layout.stride);
@@ -1140,7 +1331,7 @@ const char* ReadForCut(RE::BSTriShape* shape, dc::cut::ArmourDraw& draw, std::si
     auto* skin = shape->GetGeometryRuntimeData().skinInstance.get();
     auto* part = skin ? skin->skinPartition.get() : nullptr;
     if (!part || !part->numPartitions || part->numPartitions > 256 || !part->partitions.data()) return "no parts";
-    if (FakeRegistry().contains(part)) return "in use already";
+    if (FakeRegistry().contains(part) || HasPrivateDraw(shape->GetGeometryRuntimeData(), *part)) return "in use already";
     const unsigned nv = part->vertexCount ? part->vertexCount : shape->GetTrishapeRuntimeData().vertexCount;
     if (!nv || nv > 60000) return "too many vertices";
     const RE::BSGraphics::TriShape* first = nullptr;
@@ -1191,7 +1382,9 @@ const char* ReadForCut(RE::BSTriShape* shape, dc::cut::ArmourDraw& draw, std::si
 }
 const char* ReadForCut(RE::BSTriShape* shape, ArmourCut& cut) {
     if (const char* why = ReadForCut(shape, cut.draw, cut.targets.size(), cut.place)) return why;
-    cut.targets.push_back({RE::NiPointer<RE::BSTriShape>(shape), shape->GetGeometryRuntimeData().skinInstance->skinPartition});
+    const auto& skin = shape->GetGeometryRuntimeData().skinInstance;
+    const auto& part = skin->skinPartition;
+    cut.targets.push_back({RE::NiPointer<RE::BSTriShape>(shape), part, skin, {part->partitions.data(), part->numPartitions}});
     return nullptr;
 }
 
@@ -1335,7 +1528,8 @@ void FallbackParts(ShapeBridge& sb,const dc::Fitting& fit) {
     }
 }
 
-bool ShowParts(ShapeBridge& sb,const std::vector<fits::U>& neck,bool layered,bool force) {
+bool ShowParts(ShapeBridge& sb,const std::vector<fits::U>& neck,bool layered,bool force,
+               std::vector<dc::vbq::Packet>* batch = nullptr) {
     if (!sb.capeLayout || !sb.capeLayout->split()) return false;
     auto& fp=*sb.fakePart;
     auto& ob=*fp.bufs.front();
@@ -1355,12 +1549,14 @@ bool ShowParts(ShapeBridge& sb,const std::vector<fits::U>& neck,bool layered,boo
     if (!d.pack(ob.cpuBytes)) return false;
     ob.cpuBytes.resize(std::size_t(d.vertexCapacity)*d.layout.stride);
     if (!force && !changed) return false;
-    std::vector<dc::vbq::Packet> packets;
+    std::vector<dc::vbq::Packet> own;
+    auto& packets = batch ? *batch : own;
     packets.push_back({ob.queue.get(),ob.cpuBytes.data(),ob.cpuBytes.size()});
     for (size_t i=0;i<fp.bufs.size();++i) {
         const auto& ids=d.draw[i];
         packets.push_back({fp.bufs[i]->capeQueue.get(),reinterpret_cast<const std::uint8_t*>(ids.data()),ids.size()*sizeof(ids[0])});
     }
+    if (batch) return true;
     dc::vbq::PublishTogether(packets);
     if (render::OnRenderThread()) {
         dc::vbq::Drain(*ob.queue,render::UploadFullBuffer);
@@ -1373,20 +1569,32 @@ bool AttachCut(CloakInstance& inst, ArmourCut& cut) {
     auto* dev = GetD3DDevice();
     if (!dev) return false;
     const auto& d = cut.draw;
+    if (d.buffers.size() != cut.targets.size() || d.pieces.size() != cut.place.size()) return false;
+    std::vector<std::uint8_t> local(d.pieces.size());
     std::vector<std::unique_ptr<ShapeBridge>> made;
     std::vector<std::shared_ptr<dc::vbq::Queue>> tails(d.buffers.size()), lists(d.pieces.size());
     for (std::size_t t = 0; t < cut.targets.size(); ++t) {
         auto* shape = cut.targets[t].shape.get();
         auto* part = cut.targets[t].part.get();
         auto* skin = shape->GetGeometryRuntimeData().skinInstance.get();
-        if (!skin || skin->skinPartition.get() != part) return false;
+        const auto& binding = cut.targets[t].binding;
+        if (!skin || skin != cut.targets[t].skin.get() || !part || skin->skinPartition.get() != part ||
+            FakeRegistry().contains(part) || !binding.matches(part->partitions.data(), part->numPartitions) ||
+            HasPrivateDraw(shape->GetGeometryRuntimeData(), *part)) return false;
+        for (std::size_t i = 0; i < t; ++i) if (skin == cut.targets[i].skin.get()) return false;
+        const auto& u = d.buffers[t];
+        if ((part->vertexCount ? part->vertexCount : shape->GetTrishapeRuntimeData().vertexCount) != u.source) return false;
+        for (std::size_t p = 0; p < d.pieces.size(); ++p) {
+            if (cut.place[p].first != t) continue;
+            if (d.pieces[p].buffer != t || !binding.checkPiece(part->partitions.data(), cut.place[p].second,
+                    d.pieces[p].source.size(), u.source, fits::partitionLocal, local[p])) return false;
+        }
         auto sb = std::make_unique<ShapeBridge>();
         sb->shape.reset(shape);
         sb->origPartition = skin->skinPartition;
         sb->fakePart = std::make_unique<FakePartition>();
         auto& fp = *sb->fakePart;
         fp.parts.assign(part->partitions.data(), part->partitions.data() + part->numPartitions);
-        const auto& u = d.buffers[t];
         auto* vb = MakeBuffer(dev, u.bytes.data(), u.bytes.size(), D3D11_BIND_VERTEX_BUFFER);
         if (!vb) return false;
         for (std::size_t p = 0; p < d.pieces.size(); ++p) {
@@ -1417,10 +1625,9 @@ bool AttachCut(CloakInstance& inst, ArmourCut& cut) {
                 return best;
             };
             const std::size_t n = q.source.size();
-            const bool local = fits::partitionLocal(pr.vertexMap, pr.vertices, pr.triList, n);
             b.indices = Lengthen(q.source.data(), n, q.whole.size(), tiny([&](std::size_t k) { return q.source[k]; }));
             b.repairedList = Lengthen(pr.triList, n, q.whole.size(),
-                                      tiny([&](std::size_t k) { return local ? pr.vertexMap[pr.triList[k]] : pr.triList[k]; }));
+                                      tiny([&](std::size_t k) { return local[p] ? pr.vertexMap[pr.triList[k]] : pr.triList[k]; }));
             b.ts.vertexBuffer = reinterpret_cast<REX::W32::ID3D11Buffer*>(vb);
             b.ts.indexBuffer = reinterpret_cast<REX::W32::ID3D11Buffer*>(ib);
             b.ts.rawIndexData = b.indices.data();
@@ -1434,18 +1641,8 @@ bool AttachCut(CloakInstance& inst, ArmourCut& cut) {
     for (std::size_t t = 0; t < made.size(); ++t) {
         auto& sb = *made[t];
         auto& fp = *sb.fakePart;
-        auto& geo = sb.shape->GetGeometryRuntimeData();
-        fp.orig = sb.origPartition;
         fp.Finish(cut.targets[t].part.get());
-        FakeRegistry()[fp.AsPartition()] = &fp;
-        geo.skinInstance->skinPartition = RE::NiPointer<RE::NiSkinPartition>(fp.AsPartition());
-        sb.swapped = true;
-        for (auto& b : fp.bufs) if (geo.rendererData == b->origRD) {
-            sb.origRendererData = b->origRD;
-            geo.rendererData = &b->ts;
-            sb.swappedRendererData = true;
-            break;
-        }
+        sb.InstallDraw();
         inst.cutShapes.push_back(std::move(made[t]));
     }
     std::size_t tris = 0, room = 0;
@@ -1459,6 +1656,10 @@ bool AttachCut(CloakInstance& inst, ArmourCut& cut) {
 }
 
 constexpr std::uint32_t kCutTries = 6;
+
+bool OnCutStep(const ShapeBridge& sb) {
+    return sb.capeLayout ? sb.linkedDraw : sb.furBridges.empty();
+}
 
 void SyncCut(CloakInstance& inst, const Config& cfg) {
     (void)cfg;
@@ -1480,8 +1681,7 @@ void SyncCut(CloakInstance& inst, const Config& cfg) {
     inst.cutIdle = 0;
     if (inst.cut) {
         const bool lost = std::any_of(inst.cutShapes.begin(), inst.cutShapes.end(), [](const auto& s) {
-            auto* skin = s->shape->GetGeometryRuntimeData().skinInstance.get();
-            return !skin || skin->skinPartition.get() != s->fakePart->AsPartition();
+            return !s->OwnsDraw();
         });
         inst.cutLost += lost;
         inst.cutKept = lost ? 0 : inst.cutKept + 1;
@@ -1520,11 +1720,12 @@ void SyncCut(CloakInstance& inst, const Config& cfg) {
             cut->frame.cape=inst.cutSkin.size()==f.cape.size() ? inst.cutSkin : f.cape;
             for (std::size_t i=0;i<inst.shapes.size();++i) {
                 auto& sb=*inst.shapes[i];
-                if (!sb.capeLayout || !sb.linkedDraw) continue;
+                if (!OnCutStep(sb)) continue;
                 auto& layer=cut->cloth.emplace_back();
                 layer.shapeSlot=i;
                 layer.layout=sb.capeLayout;
                 layer.vb=sb.fakePart->bufs[0]->queue;
+                if (!layer.layout) continue;
                 layer.bridges=sb.furBridges;
                 for (auto& b:sb.fakePart->bufs) layer.ib.push_back(b->capeQueue);
             }
@@ -1552,7 +1753,7 @@ void SyncCut(CloakInstance& inst, const Config& cfg) {
         if (HidesNeck(inst)) cut.neck=inst.contact.neckHits;
         for (auto& layer:cut.cloth) {
             const auto& ob=*inst.shapes[layer.shapeSlot]->fakePart->bufs[0];
-            const auto n=std::size_t(ob.layout.count)*ob.layout.stride;
+            const auto n=layer.layout ? std::size_t(ob.layout.count)*ob.layout.stride : ob.cpuBytes.size();
             layer.bytes.assign(ob.cpuBytes.begin(),ob.cpuBytes.begin()+std::ptrdiff_t(n));
         }
     }
@@ -1601,6 +1802,7 @@ static void HoldCut(CloakInstance& inst) {
     if (!inst.cut || inst.cut->held) return;
     inst.cut->Hold();
     for (auto& layer:inst.cut->cloth) {
+        if (!layer.layout) continue;
         auto& sb=*inst.shapes[layer.shapeSlot];
         sb.pairedIndices=false;
         if (sb.capeLayout && sb.capeLayout->split()) {
@@ -2068,23 +2270,15 @@ void LoadSculpt(RE::Actor* actor,CloakInstance& inst,std::vector<dc::ShapeMeshIn
 }
 
 void NeuterFSMPBones(ShapeBridge& sb, RE::NiNode* driveParentNode) {
-    if (!sb.shape || !driveParentNode) return;
-    auto* skin = sb.shape->GetGeometryRuntimeData().skinInstance.get();
-    if (!skin || !skin->skinData || !skin->bones || !skin->boneWorldTransforms) return;
+    if (!sb.OwnsDraw() || !sb.SameBones() || !sb.sourceWorlds || !driveParentNode) return;
+    auto* skin = sb.sourceSkin.get();
     const std::uint32_t nb = skin->skinData->GetBoneCount();
     if (nb == 0 || sb.spine2BoneIdx >= nb) return;
-
-    sb.origBones.resize(nb);
-    sb.activeBones.resize(nb);
-    for (std::uint32_t b = 0; b < nb; ++b) {
-        sb.origBones[b].reset(skin->bones[b]);
-        sb.activeBones[b].reset(skin->bones[b]);
-    }
 
     const RE::NiTransform& driveS2B = sb.driveS2B;
     RE::NiUpdateData ud{};
     for (std::uint32_t b = 0; b < nb; ++b) {
-        auto* bn = skin->bones[b];
+        auto* bn = sb.origBones[b].get();
         const char* nm = bn ? bn->name.c_str() : nullptr;
         if (!bn || (b == sb.spine2BoneIdx && !sb.ownAnchor)) continue;
         if (IsSkeletonBoneName(nm)) continue;
@@ -2092,18 +2286,20 @@ void NeuterFSMPBones(ShapeBridge& sb, RE::NiNode* driveParentNode) {
         auto* n = RE::NiNode::Create(0);
         if (!n) continue;
         n->name = RE::BSFixedString((std::string("DC rigid ") + (nm ? nm : "")).c_str());
+        auto* parent = driveParentNode;
         if (const auto* limb = sb.limbBone(b)) {
             n->local = limb->local;
-            limb->parent->AttachChild(n, true);
+            parent = limb->parent.get();
         } else {
             n->local = driveS2B * skin->skinData->GetBoneDataSkinToBone(b).Invert();
-            driveParentNode->AttachChild(n, true);
         }
-        n->Update(ud);
+        sb.rigidParents.emplace_back(parent);
         sb.rigidNodes.emplace_back(n);
+        parent->AttachChild(n, true);
+        n->Update(ud);
         skin->bones[b] = n;
         skin->boneWorldTransforms[b] = &n->world;
-        sb.activeBones[b].reset(n);
+        sb.activeBones[b] = n;
     }
     sb.rigidActive = !sb.rigidNodes.empty();
 }
@@ -2117,7 +2313,7 @@ RE::NiTransform ToNiRigid(const dc::M34& m) {
     return t;
 }
 
-bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNode* spine2Node) {
+bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNode* spine2Node, const ShapeScan& scan) {
     static const auto& kSpine2 = *new RE::BSFixedString("NPC Spine2 [Spn2]");
     struct Found {
         std::string name;
@@ -2177,7 +2373,7 @@ bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNo
     for (std::size_t i = 0; i < bones.size(); ++i) {
         rest[i] = bones[i].rest;
         RE::NiNode* up = bones[i].node->parent;
-        for (int hop = 0; up && hop < 3 && par[i] < 0; ++hop, up = up->parent) {
+        for (int hop = 0; up && hop < 3 && par[i] < 0 && scan.live.contains(up); ++hop, up = up->parent) {
             for (std::size_t j = 0; j < bones.size(); ++j) {
                 if (j != i && bones[j].node == up) {
                     par[i] = int(j);
@@ -2194,6 +2390,7 @@ bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNo
         auto* skin = shape ? shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
         auto* sdata = skin ? skin->skinData.get() : nullptr;
         if (!skin || !sdata || !skin->bones || !skin->boneWorldTransforms) continue;
+        if (ShapeBridge::RigOwner(skin)) continue;
         const std::uint32_t nb = sdata->GetBoneCount();
         const std::uint32_t si = spineIdx(skin, nb);
         const RE::NiTransform s2bSp = si < nb ? sdata->GetBoneDataSkinToBone(si) : sharedS2B;
@@ -2201,12 +2398,7 @@ bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNo
         auto sb = std::make_unique<ShapeBridge>();
         sb->shape.reset(shape);
         sb->spine2BoneIdx = si;
-        sb->origBones.resize(nb);
-        sb->activeBones.resize(nb);
-        for (std::uint32_t b = 0; b < nb; ++b) {
-            sb->origBones[b].reset(skin->bones[b]);
-            sb->activeBones[b].reset(skin->bones[b]);
-        }
+        if (!sb->CaptureBones(scan)) continue;
         for (std::uint32_t b = 0; b < nb; ++b) {
             auto* bn = skin->bones[b];
             const char* nm = bn ? bn->name.c_str() : nullptr;
@@ -2217,17 +2409,21 @@ bool TryAttachRig(CloakInstance& inst, const detect::CloakGroup& group, RE::NiNo
             if (!n) continue;
             n->name = RE::BSFixedString((std::string("DC rig ") + nm).c_str());
             n->local = s2bSp * sdata->GetBoneDataSkinToBone(b).Invert();
+            sb->rigidParents.emplace_back(spine2Node);
+            sb->rigidNodes.emplace_back(n);
             spine2Node->AttachChild(n, true);
             n->Update(ud);
             sb->rigSimIdx.push_back(it->second);
             sb->rigRestLocal.push_back(n->local);
-            sb->rigidNodes.emplace_back(n);
             skin->bones[b] = n;
             skin->boneWorldTransforms[b] = &n->world;
-            sb->activeBones[b].reset(n);
+            sb->activeBones[b] = n;
         }
         sb->rigidActive = !sb->rigidNodes.empty();
-        if (sb->rigidActive) inst.shapes.push_back(std::move(sb));
+        if (sb->rigidActive) {
+            sb->RegisterRig();
+            inst.shapes.push_back(std::move(sb));
+        }
     }
     if (inst.shapes.empty()) return false;
     inst.rigMode = true;
@@ -2612,8 +2808,18 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
         return nullptr;
     };
 
+    ShapeScan scan;
+    for (const auto& sp : group.shapes) {
+        auto* skin = sp ? sp->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+        if (!CanScanShape(sp.get(), root, &scan) || ShapeBridge::RigOwner(skin) ||
+            FakeRegistry().contains(skin->skinPartition.get())) {
+            LogSkipOnce(group.key, group.label, "skin missing, copied or already in use");
+            return nullptr;
+        }
+    }
+
     auto* spine2Obj = root->GetObjectByName(RE::BSFixedString("NPC Spine2 [Spn2]"));
-    auto* spine2Node = spine2Obj ? spine2Obj->AsNode() : nullptr;
+    auto* spine2Node = scan.live.contains(spine2Obj) ? spine2Obj->AsNode() : nullptr;
     if (!spine2Node) return fail("missing NPC Spine2 [Spn2] bone");
 
     ID3D11Device* dev = GetD3DDevice();
@@ -2626,6 +2832,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
     inst->label = group.label;
     inst->actorId = actor->GetFormID();
     inst->groupKey = group.key;
+    inst->sourceKey = group.sourceKey;
     inst->bipedSlot = group.bipedSlot;
     inst->builtIn = group.builtIn;
     inst->frozen = group.layered;
@@ -2649,6 +2856,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
     }
     inst->origHadSMP = group.hasSMP;
     inst->spine2Node.reset(spine2Node);
+    inst->attachRoot.reset(root);
 
     {
         bool gotBindAlign = false;
@@ -2657,7 +2865,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
             auto* sdata0 = skin0 ? skin0->skinData.get() : nullptr;
             TorsoBone torso;
             dc::M34 invS2B{};
-            if (FindTorsoBone(skin0, sdata0, torso) && dc::invertAffine(ToM34(torso.skinToSpine2), invS2B)) {
+            if (FindTorsoBone(skin0, sdata0, torso, &scan) && dc::invertAffine(ToM34(torso.skinToSpine2), invS2B)) {
                 inst->refAlign = TurnOf(invS2B);
                 gotBindAlign = true;
             }
@@ -2678,7 +2886,8 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
     }
 
     constexpr bool kUseBoneRig = false;
-    if (kUseBoneRig && TryAttachRig(*inst, group, spine2Node)) {
+    if (kUseBoneRig && TryAttachRig(*inst, group, spine2Node, scan)) {
+        inst->attachRoot.reset();
         inst->ready = true;
         ClearSkip(group.key);
         spdlog::info("attached to '{}' (slot {}) on {:08X} by its cloth bones ({} shape(s)): {} bones, {} moving, {} hang from the body",
@@ -2703,27 +2912,16 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
             continue;
         }
 
-        if (auto fit = FakeRegistry().find(part); fit != FakeRegistry().end() && fit->second && fit->second->orig) {
-            FakePartition* old = fit->second;
-            auto& rdRef = shape->GetGeometryRuntimeData().rendererData;
-            for (auto& ob : old->bufs) {
-                if (ob && rdRef == &ob->ts && ob->origRD) rdRef = ob->origRD;
-            }
-            skin->skinPartition = old->orig;
-            part = skin->skinPartition.get();
-            spdlog::info("attach: '{}' carried a replaced skin partition from an earlier take-over; original restored",
-                         shape->name.c_str() ? shape->name.c_str() : "");
-            if (!part || part->numPartitions == 0) {
-                lastShapeErr = "missing skinPartition after restore";
-                continue;
-            }
-        }
+        if (std::any_of(inst->shapes.begin(), inst->shapes.end(), [&](const auto& prior) {
+                return prior->sourceSkin.get() == skin || prior->sourceBones == skin->bones ||
+                       (skin->boneWorldTransforms && prior->sourceWorlds == skin->boneWorldTransforms);
+            })) continue;
 
         const std::uint32_t nb = sdata->GetBoneCount();
 
         std::uint32_t spIdx = nb;
         TorsoBone torso;
-        const bool onTorso = FindTorsoBone(skin, sdata, torso);
+        const bool onTorso = FindTorsoBone(skin, sdata, torso, &scan);
         if (onTorso) spIdx = torso.bone;
         const char* fallbacks[] = {"NPC Spine2 [Spn2]", "NPC Spine1 [Spn1]", "NPC Spine [Spn0]", "NPC Pelvis [Pelv]"};
         for (const char* targetName : fallbacks) {
@@ -2740,6 +2938,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
 
         auto sb = std::make_unique<ShapeBridge>();
         sb->shape.reset(shape);
+        if (!sb->CaptureBones(scan)) return nullptr;
         sb->origPartition = skin->skinPartition;
         sb->origRendererData = shape->GetGeometryRuntimeData().rendererData;
         sb->spine2BoneIdx = spIdx;
@@ -2752,10 +2951,11 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
                 auto* bn = skin->bones[b];
                 if (!bn || b == spIdx || IsSkeletonBoneName(bn->name.c_str()) || !BoneNameHas(bn, "anchor")) continue;
                 RE::NiTransform local;
-                auto* up = SkeletonParent(bn, local);
+                auto* up = SkeletonParent(bn, local, &scan);
                 if (!up || !IsAnchorBoneName(up->name.c_str()) || !dc::finiteM(ToM34(local))) continue;
                 auto* own = root->GetObjectByName(up->name);
-                if (auto* node = own ? own->AsNode() : nullptr) sb->limbBones.push_back({b, RE::NiPointer<RE::NiNode>(node), local});
+                if (auto* node = scan.live.contains(own) ? own->AsNode() : nullptr)
+                    sb->limbBones.push_back({b, RE::NiPointer<RE::NiNode>(node), local});
             }
             if (inst->shapes.empty())
                 spdlog::info("'{}': hangs from its own bone '{}' under Spine2, {} shoulder bone(s) follow the arms", group.label,
@@ -3005,6 +3205,8 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
     inst->readMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tRead).count();
 
     if (!group.builtIn) {
+        dc::FurMatchContext furContext;
+        bool peltHide = false;
         for (std::size_t si=1;si<meshInputs.size();++si) {
             auto& sb=*inst->shapes[si];
             if (sb.driveBoneNode.get()!=inst->spine2Node.get()) continue;
@@ -3016,7 +3218,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
                 buffers[0]->vertDrivePal.size()==meshInputs[si].pos.size() &&
                 std::none_of(buffers[0]->vertDrivePal.begin(),buffers[0]->vertDrivePal.end(),
                              [](auto b){ return b==0xffu; }) &&
-                dc::MatchFurShell(meshInputs.front(),meshInputs[si],sb.furLinks,&bridges)) {
+                dc::MatchFurShell(meshInputs.front(),meshInputs[si],sb.furLinks,&bridges,&furContext)) {
                 if (!bridges.empty()) {
                     PrepareCapeIndices(sb,dev,nullptr);
                     for (auto j:bridges) sb.furBridges.push_back(fits::triangle(
@@ -3026,6 +3228,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
                 auto& hideVertex=meshInputs[si].hideVertex;
                 hideVertex.reserve(sb.furLinks.size());
                 for (const auto& link:sb.furLinks) hideVertex.push_back(link.primary);
+                if (!sb.furLinks.empty() && sb.furLinks.front().winding) peltHide = true;
                 inst->linkedFur=true;
             }
         }
@@ -3033,6 +3236,7 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
         else LoadSculpt(actor,*inst,meshInputs,inst->setup.useSingleWeightFits);
         if (inst->setup.meshSubdivide > 0) {
             for (std::size_t si = 0; si < inst->shapes.size() && si < meshInputs.size(); ++si) {
+                if (si == 0 && peltHide) continue;
                 SubdivideAttachedShape(*inst->shapes[si], meshInputs[si], refOf[si], dev,
                                        inst->setup.meshSubdivide, inst->fur,
                                        si < inst->manualSkin.size() ? &inst->manualSkin[si] : nullptr);
@@ -3058,6 +3262,20 @@ std::unique_ptr<CloakInstance> Attach(RE::Actor* actor, const detect::CloakGroup
         if (inst->fur && meshInputs.size()>1) {
             const auto linked=std::count_if(inst->shapes.begin(),inst->shapes.end(),
                                       [](const auto& sb){ return !sb->furLinks.empty(); });
+            std::size_t peltVertices=0, peltLayers=0;
+            for (const auto& s:inst->shapes) {
+                if (s->furLinks.empty() || !s->furLinks.front().winding) continue;
+                peltVertices+=s->furLinks.size();
+                ++peltLayers;
+            }
+            if (peltLayers>1) {
+                dc::FurBasisMap map(peltVertices,peltLayers);
+                for (auto& s:inst->shapes) {
+                    if (!s->furLinks.empty() && s->furLinks.front().winding)
+                        map.add(s->furLinks,s->mirrored);
+                }
+                inst->furBasisCount=map.count();
+            }
             spdlog::info("'{}': {} of {} fur layers follow the hide directly",inst->label,linked,meshInputs.size()-1);
         }
     }
@@ -3291,9 +3509,8 @@ bool RegisterMotionVectors(CloakInstance& inst) {
         sb.mvNever = true;
         if (!sb.fakePart->OneBlock()) continue;
         auto& ob = *sb.fakePart->bufs[0];
-        auto* skin = sb.shape->GetGeometryRuntimeData().skinInstance.get();
-        if (!ob.vb || ob.layout.skinOff == kNoOff || !skin || !skin->skinData || !skin->bones) continue;
-        const std::uint32_t nb = skin->skinData->GetBoneCount();
+        if (!ob.vb || ob.layout.skinOff == kNoOff || !sb.OwnsDraw() || !sb.SameBones()) continue;
+        const std::uint32_t nb = sb.sourceData->GetBoneCount();
         const std::uint32_t nv = ob.layout.count;
         const auto& bindings = inst.mesh->shapes[si].verts;
         if (!nv || sb.mvSkin.size() < nv || bindings.size() < nv || sb.spine2BoneIdx >= nb || sb.mvIndices.empty() ||
@@ -3331,14 +3548,14 @@ bool RegisterMotionVectors(CloakInstance& inst) {
         std::vector<int> slotOf(nb, -1);
         bool bad = false;
         auto slot = [&](std::uint32_t g) -> std::uint32_t {
-            if (g >= nb || !skin->bones[g]) {
+            if (g >= nb || !sb.activeBones[g]) {
                 bad = true;
                 return 0;
             }
             if (slotOf[g] < 0) {
                 slotOf[g] = int(d.bones.size());
-                d.bones.emplace_back(skin->bones[g]);
-                d.skinToBone.push_back(skin->skinData->GetBoneDataSkinToBone(g));
+                d.bones.emplace_back(sb.activeBones[g]);
+                d.skinToBone.push_back(sb.sourceData->GetBoneDataSkinToBone(g));
             }
             return std::uint32_t(slotOf[g]);
         };
@@ -3413,10 +3630,13 @@ AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reas
         return AttachState::Failed;
     }
 
+    ShapeScan scan;
     for (const auto& sbp : inst.shapes) {
         auto* shape = sbp ? sbp->shape.get() : nullptr;
         auto* skin = shape ? shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
-        if (!skin || skin->skinPartition.get() != sbp->origPartition.get() ||
+        if (!skin || skin != sbp->sourceSkin.get() || skin->skinPartition.get() != sbp->origPartition.get() ||
+            FakeRegistry().contains(skin->skinPartition.get()) || !sbp->SameBones() ||
+            !CanScanShape(shape, inst.attachRoot.get(), &scan) || !scan.live.contains(inst.spine2Node.get()) ||
             shape->GetGeometryRuntimeData().rendererData != sbp->origRendererData) {
             reason = "the shape changed while its mesh was prepared";
             return AttachState::Retry;
@@ -3431,6 +3651,8 @@ AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reas
 
     const std::uint16_t kHalfOne = F32ToHalf(1.0f);
     const auto& moved = inst.fittedSkin.empty() ? inst.manualSkin : inst.fittedSkin;
+    const bool direct = render::OnRenderThread();
+    std::vector<dc::vbq::Packet> initial;
     for (std::size_t si = 0; si < inst.shapes.size(); ++si) {
         auto& sb = *inst.shapes[si];
         const auto& bindings = inst.mesh->shapes[si].verts;
@@ -3470,26 +3692,17 @@ AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reas
                 sb.capeLayout->pack(ob->cpuBytes);
                 ob->cpuBytes.resize(std::size_t(sb.capeLayout->vertexCapacity)*sb.capeLayout->layout.stride);
             }
-            if (render::OnRenderThread()) {
+            if (direct) {
                 render::UploadFullBuffer(ob->vb, ob->cpuBytes.data(), std::uint32_t(ob->cpuBytes.size()));
             } else if (ob->queue) {
-                ob->queue->publish(ob->cpuBytes.data(), ob->cpuBytes.size());
+                initial.push_back({ob->queue.get(), ob->cpuBytes.data(), ob->cpuBytes.size()});
             }
         }
-        auto* skin = sb.shape->GetGeometryRuntimeData().skinInstance.get();
-        sb.fakePart->orig = sb.origPartition;
-        FakeRegistry()[sb.fakePart->AsPartition()] = sb.fakePart.get();
-        skin->skinPartition = RE::NiPointer<RE::NiSkinPartition>(sb.fakePart->AsPartition());
-        sb.swapped = true;
-        if (sb.origRendererData && !sb.fakePart->bufs.empty()) {
-            for (std::uint32_t pi = 0; pi < sb.origPartition->numPartitions; ++pi) {
-                if (sb.origPartition->partitions[pi].buffData == sb.origRendererData) {
-                    sb.shape->GetGeometryRuntimeData().rendererData = sb.fakePart->parts[pi].buffData;
-                    sb.swappedRendererData = true;
-                    break;
-                }
-            }
-        }
+    }
+    if (!initial.empty()) dc::vbq::PublishTogether(initial);
+    for (auto& shape : inst.shapes) {
+        auto& sb = *shape;
+        sb.InstallDraw();
         auto* driveParent = sb.driveBoneNode ? sb.driveBoneNode->AsNode() : nullptr;
         NeuterFSMPBones(sb, driveParent ? driveParent : inst.spine2Node->AsNode());
     }
@@ -3515,6 +3728,7 @@ AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reas
                                                : std::format("built in {:.1f} ms{}", b.buildMs, cfg.asyncAttach ? " in the background" : ""),
                  actMs);
     inst.build.reset();
+    inst.attachRoot.reset();
     if (inst.painted && inst.hide!=HideMode::Nothing && !inst.fit.hidesPart())
         spdlog::info("Keeping saved armour mask for '{}' with painted protection",inst.label);
     inst.liveMasks=inst.maskBody && inst.hide==HideMode::All && inst.setup.bodyShell && !inst.painted && !inst.fit.hidesPart();
@@ -3530,6 +3744,8 @@ AttachState PollAttach(CloakInstance& inst, const Config& cfg, std::string& reas
 void ResyncCloak(CloakInstance& inst) {
     inst.contact.clear();
     if (!inst.ready) return;
+    if (inst.linkedFur && !inst.shapes.empty() && inst.shapes.front()->pausedFur)
+        inst.shapes.front()->pausedFur->valid=false;
     if (inst.rigMode) inst.rig.resync();
     else if (inst.sheetMode) inst.sheet.resync();
     else inst.sim.resync();
@@ -3559,16 +3775,14 @@ bool LiveRefFrame(const CloakInstance& inst, dc::M34& outRefWorld) {
 
 void FillBoneMats(const CloakInstance& inst, std::vector<dc::M34>& outMats) {
     outMats.clear();
-    if (inst.rigMode) return;
+    if (inst.rigMode || inst.replaced) return;
     if (inst.shapes.empty() || !inst.shapes[0] || !inst.shapes[0]->shape) return;
     const auto& sb = *inst.shapes[0];
-    auto* skin = sb.shape->GetGeometryRuntimeData().skinInstance.get();
-    if (!skin || !skin->bones || !skin->skinData) return;
     const std::size_t nb = sb.allS2B.size();
-    if (nb != skin->skinData->GetBoneCount()) return;
+    if (nb != sb.activeBones.size()) return;
     outMats.resize(nb);
     for (std::size_t b = 0; b < nb; ++b) {
-        if (auto* bn = skin->bones[b]) {
+        if (auto* bn = sb.activeBones[b]) {
             const dc::M34 m = ToM34(bn->world).mul(sb.allS2B[b]);
             outMats[b] = dc::finiteM(m) ? m : dc::M34{};
         } else {
@@ -3579,16 +3793,17 @@ void FillBoneMats(const CloakInstance& inst, std::vector<dc::M34>& outMats) {
 
 void CheckRigidBones(CloakInstance& inst) {
     for (auto& sb : inst.shapes) {
-        if (!sb || !sb->rigidActive || !sb->shape) continue;
-        auto* skin = sb->shape->GetGeometryRuntimeData().skinInstance.get();
-        if (!skin || !skin->bones || !skin->boneWorldTransforms || !skin->skinData) continue;
-        const std::uint32_t nb = skin->skinData->GetBoneCount();
-        if (nb != sb->activeBones.size()) continue;
-        for (std::uint32_t b = 0; b < nb; ++b) {
-            auto* want = sb->activeBones[b].get();
-            if (want && (skin->bones[b] != want || skin->boneWorldTransforms[b] != &want->world)) {
-                skin->bones[b] = want;
-                skin->boneWorldTransforms[b] = &want->world;
+        if (!sb || !sb->OwnsDraw() || !sb->SameBones()) {
+            inst.replaced = true;
+            return;
+        }
+        if (!sb->rigidActive || !sb->sourceWorlds) continue;
+        for (std::size_t b = 0; b < sb->activeBones.size(); ++b) {
+            auto* want = sb->activeBones[b];
+            if (!want || want == sb->origBones[b].get()) continue;
+            if (sb->sourceBones[b] != want || sb->sourceWorlds[b] != &want->world) {
+                sb->sourceBones[b] = want;
+                sb->sourceWorlds[b] = &want->world;
             }
         }
     }
@@ -3681,15 +3896,72 @@ void StepCloak(CloakInstance& inst, float dt, const dc::FrameInput& inWorn, cons
     inst.lastStats.stepMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now()-start).count();
 }
 
+bool PosePausedFur(CloakInstance& inst) {
+    if (!inst.ready || inst.replaced || !inst.linkedFur || !inst.mesh || inst.shapes.empty() ||
+        inst.mesh->shapes.empty() || (inst.cut && !inst.cut->held)) return false;
+    auto& base=*inst.shapes.front();
+    if (!base.fakePart || base.fakePart->bufs.empty()) return false;
+    const auto& hide=inst.mesh->shapes.front().verts;
+    const auto& src=*base.fakePart->bufs.front();
+    if (src.layout.count<hide.size() || base.mvSkin.size()<hide.size() ||
+        src.cpuBytes.size()<hide.size()*src.layout.stride) return false;
+    if (!base.pausedFur) {
+        auto pins=std::make_unique<dc::PausedFur>(hide,inst.shapes.size());
+        for (std::size_t si=1;si<inst.shapes.size();++si) {
+            const auto& sb=*inst.shapes[si];
+            if (sb.furLinks.empty()) continue;
+            if (!sb.fakePart || sb.fakePart->bufs.empty()) return false;
+            const auto& ob=*sb.fakePart->bufs.front();
+            if (ob.layout.count<sb.furLinks.size() || ob.cpuBytes.size()<sb.furLinks.size()*ob.layout.stride)
+                return false;
+            pins->link(si,hide,sb.furLinks);
+        }
+        base.pausedFur=std::move(pins);
+    }
+    auto& pins=*base.pausedFur;
+    dc::M34 frame{}, inverse{};
+    if (pins.pins.empty() || !LiveRefFrame(inst,frame) || !dc::invertAffine(frame,inverse)) return false;
+    thread_local std::vector<dc::M34> bones;
+    FillBoneMats(inst,bones);
+    if (bones.empty()) return false;
+    const auto skinToRef=inst.refAlign.mul(base.s2bSpine2);
+    if (!pins.changed([&](std::size_t k) {
+        const auto bind=ReadPos(src.cpuBytes.data()+k*src.layout.stride,src.layout.posFloat);
+        return dc::PoseHidePoint(bind,base.mvSkin[k],bones,inverse,skinToRef.point(bind));
+    })) return false;
+
+    const bool direct=render::OnRenderThread();
+    const float thickness=inst.layered ? dc::kLayeredFur : 1.f;
+    std::vector<dc::vbq::Packet> packets;
+    if (!direct) packets.reserve(inst.shapes.size()-1);
+    for (std::size_t si=1;si<inst.shapes.size();++si) {
+        if (pins.copies[si].empty()) continue;
+        auto& sb=*inst.shapes[si];
+        auto& ob=*sb.fakePart->bufs.front();
+        pins.apply(si,sb.furLinks,thickness,sb.invS2bSpine2.mul(inst.invRefAlign),[&](std::size_t v,dc::V3 p) {
+            WritePos(ob.cpuBytes.data()+v*ob.layout.stride,p,ob.layout.posFloat);
+        });
+        if (sb.capeLayout && sb.capeLayout->split() &&
+            ShowParts(sb,{},inst.layered,false,direct ? nullptr : &packets)) continue;
+        if (direct) {
+            if (ob.queue) dc::vbq::Drain(*ob.queue,render::UploadFullBuffer);
+            render::UploadFullBuffer(ob.vb,ob.cpuBytes.data(),std::uint32_t(ob.cpuBytes.size()));
+        } else if (ob.queue) {
+            packets.push_back({ob.queue.get(),ob.cpuBytes.data(),ob.cpuBytes.size()});
+        }
+    }
+    if (!packets.empty()) dc::vbq::PublishTogether(packets);
+    return true;
+}
+
 void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist, const Config& cfg) {
-    if (!inst.ready || (!inst.rigMode && !inst.mesh)) return;
+    if (!inst.ready || inst.replaced || (!inst.rigMode && !inst.mesh)) return;
     if (inst.rigMode) {
         ApplyRigPose(inst);
         return;
     }
     for (const auto& s : inst.shapes) {
-        auto* skin = s && s->swapped && s->fakePart && s->shape ? s->shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
-        if (skin && skin->skinPartition.get() != s->fakePart->AsPartition()) {
+        if (!s || !s->OwnsDraw() || !s->SameTables()) {
             inst.replaced = true;
             return;
         }
@@ -3715,9 +3987,15 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
     }
 
     const bool direct = render::OnRenderThread();
+
+    std::vector<dc::vbq::Packet> packets;
+    const bool batch = !direct && inst.shapes.size() > 1;
+    if (batch) packets.reserve(inst.shapes.size());
     thread_local dc::LayerOffsets layers;
     thread_local std::vector<dc::V3> hide,hideN,hideT;
     thread_local std::vector<std::array<dc::FurBasis,4>> basis;
+    thread_local dc::FurBasisCache peltCache;
+    if (inst.furBasisCount) peltCache.begin(inst.furBasisCount);
     dc::M34 basisFrame{};
     basis.clear();
     hide.clear();
@@ -3730,7 +4008,8 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
         auto& sb = *inst.shapes[si];
         if (!sb.fakePart || sb.fakePart->bufs.empty()) continue;
         const bool linked=!sb.furLinks.empty() && !hide.empty() &&
-                          hide.size()==inst.mesh->shapes[0].verts.size();
+                          hide.size()==inst.mesh->shapes[0].verts.size() &&
+                          hideN.size()==hide.size() && hideT.size()==hide.size();
 
         auto& made=inst.contact;
         if (!linked && si==0 && made.active && made.drawFresh && made.drawPos.size()==inst.mesh->shapes[0].verts.size() &&
@@ -3781,14 +4060,18 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
             for (auto& each:sb.fakePart->bufs) {
                 if (!each->capeQueue || !each->live.update(each->indices,inst.layered ? sb.furBridges : original)) continue;
                 const auto& indices=each->live.draw;
-                each->capeQueue->publish(reinterpret_cast<const std::uint8_t*>(indices.data()),
-                                         indices.size()*sizeof(indices[0]));
+                const auto* data = reinterpret_cast<const std::uint8_t*>(indices.data());
+                const auto size = indices.size()*sizeof(indices[0]);
+                if (batch) packets.push_back({each->capeQueue.get(),data,size});
+                else each->capeQueue->publish(data,size);
                 if (direct) dc::vbq::Drain(*each->capeQueue,render::UploadFullBuffer);
             }
             sb.pairedIndices=inst.layered;
         }
 
-        bool cached=linked && writeNT;
+        const bool peltCached=linked && writeNT && inst.furBasisCount &&
+            sb.furLinks.front().winding && peltCache.accept(refToSkin);
+        bool cached=linked && writeNT && !sb.furLinks.front().winding;
         if (cached && basis.empty()) {
             basisFrame=refToSkin;
             basis.resize(hide.size());
@@ -3839,9 +4122,12 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
             if (tuckEdge) seatPoint(v,pSkin);
             WritePos(vp, pSkin, lay.posFloat);
             if (writeNT) {
-                const bool reverse=linked && dc::dot(bindings[v].restNormal,inst.mesh->shapes[0].verts[k].restNormal)<0;
-                if (cached) {
-                    const auto& frame=basis[k][(reverse ? 1 : 0)+(sb.basisSign(v)<0 ? 2 : 0)];
+                const bool reverse=linked && (sb.furLinks[v].winding ? sb.furLinks[v].winding<0 :
+                    dc::dot(bindings[v].restNormal,inst.mesh->shapes[0].verts[k].restNormal)<0);
+                const dc::FurBasis* packed=cached ? &basis[k][(reverse ? 1 : 0)+(sb.basisSign(v)<0 ? 2 : 0)] :
+                    peltCached ? peltCache.get(sb.furLinks[v],hideN[k],hideT[k],sb.basisSign(v)) : nullptr;
+                if (packed) {
+                    const auto& frame=*packed;
                     std::memcpy(vp+lay.normOff,frame.normal,lay.tanOff==kNoOff ? 3 : 4);
                     if (lay.tanOff!=kNoOff) {
                         std::memcpy(vp+lay.tanOff,frame.tangent,4);
@@ -3856,7 +4142,8 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
                 np[1] = PackSNorm8(nSkin.y);
                 np[2] = PackSNorm8(nSkin.z);
                 if (lay.tanOff != kNoOff) {
-                    const dc::V3 tSkin = dc::unitOr(refToSkin.vec(linked ? hideT[k] : sTan[v]), {1, 0, 0});
+                    const auto tangent = linked ? sb.furLinks[v].tangent(hideN[k],hideT[k]) : sTan[v];
+                    const dc::V3 tSkin = dc::unitOr(refToSkin.vec(tangent), {1, 0, 0});
                     const dc::V3 bSkin = dc::unitOr(dc::cross(nSkin, tSkin), {0, 0, 1})*sb.basisSign(v);
                     np[3] = PackSNorm8(bSkin.y);
                     std::uint8_t* tp = vp + lay.tanOff;
@@ -3888,11 +4175,11 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
                     hide[j]=dc::PoseHidePoint(bind,sb.mvSkin[j],bones,inverse,hide[j]);
             }
         }
-        if (sb.capeLayout && sb.linkedDraw && paired()) continue;
+        if (paired() && OnCutStep(sb)) continue;
         if (sb.capeLayout && sb.capeLayout->split()) {
             static const std::vector<fits::U> none;
             const bool neck=sb.linkedDraw && HidesNeck(inst) && inst.setup.bodyShell;
-            if (ShowParts(sb,neck ? inst.contact.neckHits : none,inst.layered,false)) continue;
+            if (ShowParts(sb,neck ? inst.contact.neckHits : none,inst.layered,false,batch ? &packets : nullptr)) continue;
         }
         if (direct) {
             if (ob.queue) {
@@ -3901,10 +4188,13 @@ void UploadFrame(CloakInstance& inst, const dc::M34& refWorld, float cameraDist,
                 });
             }
             render::UploadFullBuffer(ob.vb, ob.cpuBytes.data(), std::uint32_t(ob.cpuBytes.size()));
+        } else if (batch && ob.queue) {
+            packets.push_back({ob.queue.get(),ob.cpuBytes.data(),ob.cpuBytes.size()});
         } else if (ob.queue) {
             ob.queue->publish(ob.cpuBytes.data(), ob.cpuBytes.size());
         }
     }
+    if (!packets.empty()) dc::vbq::PublishTogether(packets);
     SyncCut(inst,cfg);
     SyncMasks(inst,cfg);
     if (!paired()) UpdateNeckIndices(inst,HidesNeck(inst) && inst.setup.bodyShell);
@@ -3981,12 +4271,16 @@ void SetMidRender(bool on) { g_midRender = on; }
 void PumpGraveyard(std::uint64_t frame) {
     g_lastFrame = frame;
     PumpFilmClears();
-    if ((frame % 120) == 0 && !Orphans().empty()) {
+    if (!Orphans().empty()) {
         auto& o = Orphans();
-        const std::size_t before = o.size();
-        o.erase(std::remove_if(o.begin(), o.end(), [](const auto& f) { return !f || !f->Referenced(); }), o.end());
-        if (o.size() != before) spdlog::info("cloak detach: {} kept skin partition(s) released, {} left", before - o.size(), o.size());
+        std::erase_if(o, [frame](const auto& f) {
+            if (frame < f->nextCheck + (g_midRender ? 4u : 0u)) return false;
+            if (!f->Referenced()) return true;
+            f->nextCheck = frame + 120;
+            return false;
+        });
     }
+    if (!g_midRender && !render::FlushInstalled()) dc::vbq::ReleaseClosedDirect();
     if (g_graveyard.empty()) return;
     g_graveyard.erase(
         std::remove_if(g_graveyard.begin(), g_graveyard.end(),

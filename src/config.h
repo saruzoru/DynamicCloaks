@@ -63,6 +63,8 @@ struct Config {
     bool async = true;
     bool player = true;
     bool npcs = true;
+    bool pausePlayerFirstPerson = true;
+    bool pauseNPCFirstPerson = false;
     bool takeOverSMP = true;
     bool takeOverStatic = true;
     bool builtInCapes = true;

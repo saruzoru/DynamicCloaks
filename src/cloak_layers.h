@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 #pragma once
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -9,6 +10,30 @@
 #include <span>
 
 namespace dc::layers {
+inline constexpr std::uint32_t kMaxShapes = 64;
+
+struct SkinBinding {
+    const void* shape;
+    const void* skin;
+    const void* bones;
+    const void* worlds;
+
+    bool sharesDraw(const SkinBinding& b) const {
+        return (shape && shape == b.shape) || (skin && skin == b.skin) ||
+               (bones && bones == b.bones) || (worlds && worlds == b.worlds);
+    }
+};
+
+inline std::uint64_t groupKey(std::uint64_t source, std::span<const std::uintptr_t> surfaces) {
+    std::array<std::uintptr_t, kMaxShapes> order;
+    if (surfaces.size() > order.size()) return 0;
+    std::copy(surfaces.begin(), surfaces.end(), order.begin());
+    std::sort(order.begin(), order.begin() + surfaces.size());
+    auto h = 14695981039346656037ull ^ source;
+    for (std::size_t i = 0; i < surfaces.size(); ++i) h = (h ^ order[i]) * 1099511628211ull;
+    return h;
+}
+
 inline bool referenceBody(const char* name) {
     if (!name) return false;
     const std::string_view s{name};
@@ -22,7 +47,9 @@ inline bool referenceBody(const char* name) {
         const auto suffix=s.substr(word.size());
         return suffix.empty() || suffix=="_0" || suffix=="_1";
     };
-    return is("3ba") || is("3bbb") || is("cbbe") || is("himbo");
+    return is("3ba") || is("3bbb") || is("cbbe") || is("himbo") || is("himbo - body") ||
+           is("himbo - body hp") || is("maleunderwearbody:0") || is("femaleunderwearbody:0") ||
+           is("maleunderwearfullbody:1_2") || is("dummy");
 }
 
 inline bool collisionHelper(const char* name) {
@@ -30,10 +57,27 @@ inline bool collisionHelper(const char* name) {
     std::string s{name};
     for (char& c:s) if (c>='A' && c<='Z') c=char(c+('a'-'A'));
     return s.starts_with("cc_col") || s.starts_with("virtual") || s.find("collision")!=s.npos ||
-           s.find("collider")!=s.npos;
+           s.find("collider")!=s.npos || s=="proxy" || s=="clcol" || s=="topcol" || s=="stabilizer";
 }
 
-struct ShapeSize { std::int64_t tris; bool trim; };
+inline unsigned hideLayer(const char* name) {
+    constexpr unsigned other = ~0u;
+    if (!name) return other;
+    for (char expected : std::string_view("thehide")) {
+        char c = *name++;
+        if (c >= 'A' && c <= 'Z') c = char(c + ('a'-'A'));
+        if (c != expected) return other;
+    }
+    if (!*name) return 0;
+    if (*name++ != '.' || !*name) return other;
+    unsigned n = 0;
+    while (*name) {
+        if (*name < '0' || *name > '9' || n > 999) return other;
+        n = n*10 + unsigned(*name++ - '0');
+    }
+    return n;
+}
+struct ShapeSize { std::int64_t tris; bool trim; unsigned layer = ~0u; };
 inline std::size_t primaryShape(std::span<const ShapeSize> shapes) {
     constexpr std::int64_t kDense=4500,kLeastShare=12;
     std::int64_t most=0;
@@ -46,7 +90,7 @@ inline std::size_t primaryShape(std::span<const ShapeSize> shapes) {
         if (s.trim) score=s.tris>kDense ? -2000000-s.tris : s.tris;
         else if (s.tris*kLeastShare<most) score=-1000000+s.tris;
         else score=s.tris>kDense ? 1000000-s.tris : 2000000+s.tris;
-        if (score>bestScore) { bestScore=score; best=i; }
+        if (score>bestScore || (score==bestScore && s.layer<shapes[best].layer)) { bestScore=score; best=i; }
     }
     return best;
 }

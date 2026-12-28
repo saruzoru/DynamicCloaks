@@ -86,6 +86,8 @@ struct ClothMesh {
     std::vector<V3> restSkinPos;
     std::vector<BoneSkin4> proxySkin;
     bool hasLiveSkin = false;
+    bool wrappedPelt = false;
+    std::vector<V3> peltOffset;
     std::vector<float> freeWeight;
     std::vector<float> staple;
     std::vector<float> invMass;

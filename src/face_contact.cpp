@@ -2735,6 +2735,18 @@ void clearBack(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput&
     }
     if (anchor) warm=g.adjusted;
     else {
+        if (in.manualFit && !draw.wrapped && !draw.inner && !in.inAir && !in.riding && pass.rise<=.01f &&
+            dt>0 && dt<.08f && warm.size()==count && pass.drawRest.size()==count &&
+            (g.firm.empty() || g.firm.size()==count) && (mesh.drawPart.empty() || mesh.drawPart.size()==count)) {
+            const float step=std::max(3.f,450.f*dt)*scale;
+            for (size_t i=0;i<count;++i) {
+                if (binds[i].freeWeight<.95f || pass.drawRest[i].z>=-24.f || !finite(warm[i]) ||
+                    (!g.firm.empty() && g.firm[i]>0.f) || (!mesh.drawPart.empty() && mesh.drawPart[i])) continue;
+                const float last=g.baseFit[i].y+warm[i].y;
+                auto& y=g.adjusted[i].y;
+                if (std::isfinite(last)) y=std::clamp(y,last-step,last+step);
+            }
+        }
         warm.resize(count);
         for(size_t i=0;i<count;++i) warm[i]=g.adjusted[i]-g.baseFit[i];
     }
@@ -3322,7 +3334,7 @@ void finishDraw(Grid& g,FaceContact& pass,const ClothMesh& mesh,const FrameInput
     const auto& bindings=mesh.shapes[0].verts;
     if (bindings.size()!=draw.weights.size() || (draw.skin && draw.skin->size()!=bindings.size())) return;
 
-    if (mesh.layerPairs.empty() && std::all_of(bindings.begin(),bindings.end(),
+    if (mesh.layerPairs.empty() && mesh.peltOffset.empty() && std::all_of(bindings.begin(),bindings.end(),
             [](const auto& b) {return b.tri==RenderBinding::kDirect;})) {
         g.cloth.resize(bindings.size());
         for (size_t i=0;i<bindings.size();++i) g.cloth[i]=pass.pos[bindings[i].p0];
@@ -3625,7 +3637,10 @@ void FaceContact::solve(const ClothMesh& mesh, const FrameInput& in, const SimPa
     if (!projected || in.hipGearCount) grid.cloth.resize(binds.size());
     if (!projected || in.hipGearCount) for (std::size_t i=0; i<binds.size(); ++i) {
         const auto& b=binds[i];
-        if (b.tri==RenderBinding::kDirect) grid.cloth[i]=posed[b.p0];
+        if (b.tri==RenderBinding::kDirect) {
+            grid.cloth[i]=posed[b.p0];
+            if (mesh.peltOffset.size()==binds.size()) grid.cloth[i]+=mesh.peltOffset[i];
+        }
         else {
             const auto* t=mesh.tris.data()+3*b.tri;
             const auto n=unitOr(normal[t[0]]*b.w0+normal[t[1]]*b.w1+normal[t[2]]*b.w2,back);

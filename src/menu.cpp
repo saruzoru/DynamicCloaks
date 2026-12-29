@@ -8,6 +8,7 @@
 
 #include "cloak_detect.h"
 #include "cloak_layers.h"
+#include "cape_filter.h"
 #include "mv_game.h"
 #include "preview_game.h"
 
@@ -22,13 +23,6 @@ std::string Lower(std::string_view s) {
     return out;
 }
 
-bool HasCapeWord(const char* text, bool shoulder) {
-    if (!text || !*text) return false;
-    const auto s = Lower(text);
-    return s.contains("cloak") || s.contains("cloack") || s.contains("cape") || s.contains("mantle") ||
-           (shoulder && (s.contains("pelt") || s.contains("fur")));
-}
-
 bool EligibleCape(RE::TESObjectARMO* armor, const Config& cfg) {
     using Slot = RE::BGSBipedObjectForm::BipedObjectSlot;
     using Flags = RE::TESObjectARMO::RecordFlags;
@@ -40,7 +34,9 @@ bool EligibleCape(RE::TESObjectARMO* armor, const Config& cfg) {
                                                Slot::kModChestSecondary, Slot::kModBack, Slot::kModMisc1, Slot::kModMisc2)) return false;
     const char* name = armor->GetName();
     if (!name || !*name || !detect::IsCloakItem(armor, shoulder ? int(RE::BIPED_OBJECT::kModShoulder) : -1, cfg)) return false;
-    const auto matches = [shoulder](const char* text) { return HasCapeWord(text, shoulder); };
+    const auto matches = [shoulder, &cfg](const char* text) {
+        return filter::capeWord(filter::searchable(text, cfg.notCapeWords), shoulder);
+    };
     if (matches(name) || matches(armor->GetFormEditorID())) return true;
     for (auto* addon : armor->armorAddons) {
         if (!addon || addon->IsDeleted()) continue;
@@ -191,7 +187,7 @@ ui::Worn ReadWorn() {
         } else {
             const auto* armor = form->As<RE::TESObjectARMO>();
             if (!armor || !(armor->HasPartOf(Slot::kModChestPrimary) ||
-                            HasCapeWord(name.c_str(), armor->HasPartOf(Slot::kModShoulder)))) continue;
+                            filter::capeWord(filter::searchable(name.c_str(), cfg.notCapeWords), armor->HasPartOf(Slot::kModShoulder)))) continue;
         }
         seen.insert(form);
         cape.item = MakeItem(form);

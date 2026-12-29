@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 #include "simulation_policy.h"
 #include "cloak_layers.h"
+#include "cape_filter.h"
 #include "cut_binding.h"
 #include "vb_handoff.h"
 #include "config.h"
@@ -35,6 +36,36 @@ void viewAndScheduling() {
     check(scans.take({false,true}) == dc::Wearers{true,false}, "player scan independent of busy NPC");
     check(scans.take({}) == dc::Wearers{false,true}, "deferred NPC scan");
     check(!scans.pending.any(), "both scans finished");
+}
+
+void cloakDetection() {
+    using namespace dcp::filter;
+    const std::string ignored[] = {"stormcloak"};
+    check(!wornCape("Fur Boots","ArmorStormcloakBoots",7,false,ignored),"Stormcloak boots by editor ID");
+    check(!wornCape("Fur Gauntlets","ArmorStormcloakGauntlets",3,false,ignored),"Stormcloak gauntlets by editor ID");
+    check(!wornCape("Stormcloak Officer Boots","0_Officer_Boots",7,false,ignored),"officer boots");
+    check(!wornCape("Stormcloak Officer Gauntlets","0_Officer_Gauntlets",3,false,ignored),"officer gauntlets");
+    for (int slot : {0,1,2,3,4,7,8,9,11,12,13})
+        check(!wornCape("Cloak faction gear","CapeBoots",slot,false,{}),"no guessing on armour slots");
+    for (int slot : {-1,10,15,17,18,27,30}) {
+        check(!wornCape("Stormcloak Officer","ArmorSTORMCLOAK",slot,false,ignored),"mask both item strings");
+        check(wornCape("Stormcloak Officer Cloak",nullptr,slot,false,ignored),"second cloak word");
+        check(wornCape(nullptr,"CloakStormcloakLinen",slot,false,ignored),"leading cloak word");
+        check(wornCape("Frost","StormcloakCape",slot,false,ignored),"trailing cape word");
+    }
+    check(wornCape("Stormcloak",nullptr,16,true,ignored),"cloak slot with no remaining word");
+    check(wornCape("Windhelm Cloak","0_Windhelm_Cloak",10,true,ignored),"cloak in tail slot");
+    check(wornCape("Hunter's Folly",nullptr,10,true,ignored),"named cape in a secondary slot");
+    check(!wornCape("Brown Fur Collar (for Pauldrons)",nullptr,16,true,ignored),"fur collar");
+    check(!wornCape(nullptr,"0_Fur_Collar_Brown",16,true,ignored),"translated fur collar");
+    check(wornCape("Cloak with Fur Collar",nullptr,16,true,ignored),"collar on cloak");
+    check(!wornCape("Stormcloak Shield",nullptr,16,true,ignored),"back shield");
+    check(!wornCape("Cape Tail",nullptr,10,false,ignored),"tail");
+    check(wornCape("Wolf Pelt",nullptr,27,false,ignored),"shoulder pelt");
+    const std::string extra[] = {"stormcloak","redcape",""};
+    check(!wornCape("RedCapeRedCape","Stormcloak",17,false,extra),"custom exclusions");
+    check(searchable("StormCloakCape",ignored).ends_with("cape"),"built-in cape suffix");
+    check(!capeWord(searchable("StormCloak",ignored)),"built-in cuirass");
 }
 
 void layers() {
@@ -201,6 +232,7 @@ void ini(const std::filesystem::path& build,const std::filesystem::path& default
 
 int main(int argc, char** argv) {
     viewAndScheduling();
+    cloakDetection();
     layers();
     cutReplacement();
     readbacks();
@@ -208,5 +240,5 @@ int main(int argc, char** argv) {
     check(argc==3,"build folder and default INI required");
     ini(argv[1],argv[2]);
 #endif
-    std::puts("PASS: first-person pause, scan scheduling, pelt layers, binding changes, cut replacement and GPU readback");
+    std::puts("PASS: cloak detection, first-person pause, scan scheduling, pelt layers, binding changes, cut replacement and GPU readback");
 }

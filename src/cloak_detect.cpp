@@ -3,6 +3,7 @@
 #include "pch.h"
 #include "cloak_detect.h"
 #include "cloak_layers.h"
+#include "cape_filter.h"
 #include "vb_bridge.h"
 
 #include <array>
@@ -11,8 +12,6 @@
 namespace dcp::detect {
 namespace {
 constexpr int kSlotCloakIdx = 16;
-
-constexpr std::string_view kCloakWords[] = {"cloak", "cloack", "cape", "mantle"};
 
 constexpr std::array<char, 256> MakeFoldTable() {
     std::array<char, 256> t{};
@@ -151,16 +150,6 @@ void StoreAnswer(const CacheKey& key, std::int8_t ItemAnswers::*field, bool answ
     g_items[key].*field = answer ? std::int8_t(1) : std::int8_t(0);
 }
 
-bool IsBackShieldName(RE::TESForm* item) {
-    if (!item) return false;
-    const char* n = item->GetName();
-    if (!Has(n, "shield")) return false;
-    for (const auto k : kCloakWords) {
-        if (Has(n, k)) return false;
-    }
-    return true;
-}
-
 bool IsCloakItemUncached(RE::TESForm* item, int slot, const Config& cfg) {
     if (item && (!cfg.includeItems.empty() || !cfg.excludeItems.empty())) {
         const char* n = item->GetName();
@@ -169,23 +158,13 @@ bool IsCloakItemUncached(RE::TESForm* item, int slot, const Config& cfg) {
             if (slot != int(RE::BIPED_OBJECT::kBody) && HasAny(n, cfg.includeItems)) return true;
         }
     }
-    if (IsBackShieldName(item)) return false;
-    if (slot == kSlotCloakIdx) return true;
     if (slot == int(RE::BIPED_OBJECT::kBody)) return false;
-    if (IsBackpackItem(item, slot, cfg)) return false;
-    if (!item) return false;
-    if (auto* armo = item->As<RE::TESObjectARMO>()) {
-        if (armo->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kModChestPrimary)) return true;
-    }
-
-    const ItemText text(item, false);
-    if (text.Contains("tail")) return false;
-
-    if (slot == 27 && (text.Contains("pelt") || text.Contains("fur"))) return true;
-    for (const auto k : kCloakWords) {
-        if (text.Contains(k)) return true;
-    }
-    return false;
+    if (!item) return slot == kSlotCloakIdx;
+    if (slot != kSlotCloakIdx && IsBackpackItem(item, slot, cfg)) return false;
+    const auto* armor = item->As<RE::TESObjectARMO>();
+    const bool cloakSlot = slot == kSlotCloakIdx ||
+        (armor && armor->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kModChestPrimary));
+    return filter::wornCape(item->GetName(), item->GetFormEditorID(), slot, cloakSlot, cfg.notCapeWords);
 }
 
 bool IsBackpackItemUncached(RE::TESForm* item, int slot, const Config& cfg) {
@@ -398,13 +377,7 @@ bool IsBackpackItem(RE::TESForm* item, int slot, const Config& cfg) {
 
 bool IsCapeShapeName(const char* name, const Config& cfg) {
     if (Has(name, "kilt") || Has(name, "outfit")) return false;
-    if (cfg.notCapeWords.empty() || !name) return HasAny(name, cfg.extraCapeShapes);
-
-    std::string rest(name);
-    for (char& c : rest) c = Fold(c);
-    for (const auto& w : cfg.notCapeWords) {
-        for (auto at = rest.find(w); at != std::string::npos; at = rest.find(w, at)) rest.replace(at, w.size(), " ");
-    }
+    const auto rest = filter::searchable(name, cfg.notCapeWords);
     return HasAny(rest.c_str(), cfg.extraCapeShapes);
 }
 

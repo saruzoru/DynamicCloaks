@@ -1055,7 +1055,7 @@ std::string ConfigText(const Config& c) {
       << "[Filter]\n"
       << "; Comma-separated substring patterns (case-insensitive) for extra built-in cape shapes or excluded shapes\n"
       << "sExtraCapeShapes = " << c.extraCapeShapesRaw << "\n"
-      << "; Taken out of a shape name before the words above are looked for (the guard and Stormcloak cuirass is named StormCloak)\n"
+      << "; Ignore these words when checking item names, editor IDs and mesh names for cape words.\n"
       << "sNotCapeWords = " << c.notCapeWordsRaw << "\n"
       << "; A cloak whose item name, editor ID or shape names hold one of these is a fur cloak (see fFurWeight)\n"
       << "sFurWords = " << c.furWordsRaw << "\n"
